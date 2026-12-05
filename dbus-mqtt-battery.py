@@ -677,8 +677,12 @@ class DbusAggregateService:
             self._dbusservice["/System/MaxTemperatureCellId"] = data.get("max_temp_id")
 
     def _update_soc_alarm(self, data: dict[str, Any]):
-        """Publish every sample; log transitions and a two-minute reminder."""
-        soc = data.get("soc", 100)
+        """Publish every sample; log transitions and a two-minute reminder.
+
+        The displayed /Soc is a high percentile, but a low member must still
+        raise the alarm because it limits the usable series string.
+        """
+        soc = data.get("soc_min", data.get("soc", 100))
         if soc <= self.config.battery.alarm_low_soc_critical:
             severity = 2
         elif soc <= self.config.battery.alarm_low_soc:
@@ -874,8 +878,11 @@ class DbusAggregateService:
         Victron MPPT/Inverter will respect these limits when DVCC is enabled
         in the GX device settings.
         """
-        # Calculate DVCC parameters
-        dvcc = self.dvcc.calculate(data)
+        # Calculate DVCC parameters. The SOC taper deliberately keeps using the
+        # weakest member even though /Soc displays the high percentile.
+        dvcc = self.dvcc.calculate(
+            {**data, "soc": data.get("soc_min", data.get("soc"))}
+        )
 
         ccl = dvcc["ccl"]
         dcl = dvcc["dcl"]

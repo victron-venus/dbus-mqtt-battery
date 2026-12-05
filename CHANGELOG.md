@@ -5,6 +5,7 @@
 ### Changed
 
 - Refresh pinned dependencies and reusable workflows since 2.8.1; no functional change is recorded for this base.
+- In the legacy configuration path, display `/Soc` as the 95th percentile of individual member SoCs instead of the minimum. Low-SoC alarms and the DVCC SOC taper continue to use the minimum member reading.
 
 ### Upgrade
 
