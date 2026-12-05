@@ -134,6 +134,15 @@ def test_all_lost_or_explicitly_offline_modules_fail_closed(battery_service):
     assert_unavailable(service, 2)
 
 
+def test_displayed_soc_uses_percentile_but_low_alarm_uses_minimum(battery_service):
+    _, client, service = battery_service
+    for battery, soc in zip(client.batteries.values(), (1, 44)):
+        refresh_battery(battery, soc=soc)
+    service.update()
+    assert abs(service._dbusservice["/Soc"] - 41.9) < 0.01
+    assert service._dbusservice["/Alarms/LowSoc"] == 2
+
+
 def test_soc_warning_logs_transitions_and_two_minute_reminders(
     battery_service, monkeypatch, caplog
 ):
