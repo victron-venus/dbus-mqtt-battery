@@ -181,10 +181,20 @@ class TestGetAggregateData:
         assert result["voltage"] == 12.5
         assert result["current"] == 5.0
         assert result["soc"] == 80.0
+        assert result["soc_min"] == 80.0
         assert "min_cell" in result
         assert "max_cell" in result
         assert "allow_charge" in result
         assert "allow_discharge" in result
+
+    def test_soc_uses_95th_percentile_of_member_readings(self):
+        client = make_client(battery_count=4)
+        for battery, soc in zip(client.batteries.values(), (1, 44, 63, 64)):
+            refresh_battery(battery, soc=soc)
+        result = client.get_aggregate_data()
+        # Inclusive linear interpolation: 63 + 0.85 * (64 - 63).
+        assert abs(result["soc"] - 63.85) < 1e-6
+        assert result["soc_min"] == 1.0
 
 
 class TestAggregateFreshness:

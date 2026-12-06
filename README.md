@@ -49,7 +49,7 @@ Release archives contain the entrypoint, runtime package, DVCC module, SetupHelp
 
 ## Aggregate telemetry freshness
 
-Each ESP32 aggregate reading (voltage, current, power, state of charge, and capacity) expires independently after 60 seconds. If one aggregate topic stops updating, the service falls back to current per-BMS readings for that field; updates on other topics cannot keep the old value active. Fresh zero readings remain valid. Invalid or non-finite aggregate payloads do not refresh telemetry.
+Each ESP32 aggregate reading (voltage, current, power, state of charge, and capacity) expires independently after 60 seconds. If one aggregate topic stops updating, the service falls back to current per-BMS readings for that field; updates on other topics cannot keep the old value active. Fresh zero readings remain valid. Invalid or non-finite aggregate payloads do not refresh telemetry. In the legacy configuration path, the fallback SoC is the 95th percentile of the individual member readings (inclusive linear interpolation), so one badly calibrated member does not define the displayed string. Low-SoC alarms and the DVCC SOC taper still use the minimum member reading.
 
 Each configured series BMS must supply fresh voltage, current, SoC, all configured cell voltages, temperature and explicit permissions. Every required physical field expires independently within the same 60-second window. Atomic MOS status also expires independently; legacy binary permissions remain latched while measurements are fresh because old firmware publishes them only on change. Status, capacity and cycle counters cannot refresh electrical measurements.
 
