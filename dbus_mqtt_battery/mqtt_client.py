@@ -46,6 +46,7 @@ def _percentile(values: list[float], percentile: float) -> float:
     weight = position - lower
     return ordered[lower] + (ordered[upper] - ordered[lower]) * weight
 
+
 # Supported paho-mqtt versions
 try:
     import paho.mqtt.client as mqtt
@@ -552,9 +553,7 @@ class MqttBatteryClient:
             _percentile([b["soc"] for b in valid_batts], SOC_AGGREGATE_PERCENTILE),
         )
         if soc < 0:
-            soc = _percentile(
-                [b["soc"] for b in valid_batts], SOC_AGGREGATE_PERCENTILE
-            )
+            soc = _percentile([b["soc"] for b in valid_batts], SOC_AGGREGATE_PERCENTILE)
         capacity = totals.get("total_capacity", total_capacity_remaining)
         if capacity < 0:
             capacity = total_capacity_remaining
