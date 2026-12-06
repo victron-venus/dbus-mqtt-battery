@@ -880,9 +880,7 @@ class DbusAggregateService:
         """
         # Calculate DVCC parameters. The SOC taper deliberately keeps using the
         # weakest member even though /Soc displays the high percentile.
-        dvcc = self.dvcc.calculate(
-            {**data, "soc": data.get("soc_min", data.get("soc"))}
-        )
+        dvcc = self.dvcc.calculate({**data, "soc": data.get("soc_min", data.get("soc"))})
 
         ccl = dvcc["ccl"]
         dcl = dvcc["dcl"]
