@@ -25,6 +25,28 @@ if TYPE_CHECKING:
 logger = logging.getLogger("MqttBattery")
 MAX_RETIRED_BOOT_IDS = 4096
 
+# Displayed series SoC. A single badly calibrated member must not define the
+# whole string, so use a high percentile of the individual BMS readings.
+# Protective alarms and DVCC continue to use the minimum member SoC.
+SOC_AGGREGATE_PERCENTILE = 95.0
+
+
+def _percentile(values: list[float], percentile: float) -> float:
+    """Return an inclusive, linearly interpolated percentile of nonempty values."""
+    if not values:
+        raise ValueError("percentile requires at least one value")
+    if not 0.0 <= percentile <= 100.0:
+        raise ValueError("percentile must be between 0 and 100")
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * percentile / 100.0
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return ordered[lower]
+    weight = position - lower
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * weight
+
+
 # Supported paho-mqtt versions
 try:
     import paho.mqtt.client as mqtt
@@ -526,9 +548,12 @@ class MqttBatteryClient:
             power = sum(b["power"] for b in valid_batts)
             if abs(power) < 1.0:
                 power = voltage * current
-        soc = totals.get("total_soc", min(b["soc"] for b in valid_batts))
+        soc = totals.get(
+            "total_soc",
+            _percentile([b["soc"] for b in valid_batts], SOC_AGGREGATE_PERCENTILE),
+        )
         if soc < 0:
-            soc = min(b["soc"] for b in valid_batts)
+            soc = _percentile([b["soc"] for b in valid_batts], SOC_AGGREGATE_PERCENTILE)
         capacity = totals.get("total_capacity", total_capacity_remaining)
         if capacity < 0:
             capacity = total_capacity_remaining
@@ -684,6 +709,7 @@ class MqttBatteryClient:
             "current": current,
             "power": power,
             "soc": soc,
+            "soc_min": min(b["soc"] for b in valid_batts),
             "capacity": capacity,
             "capacity_full": total_capacity_full,
             "min_cell": min_cell_voltage,
