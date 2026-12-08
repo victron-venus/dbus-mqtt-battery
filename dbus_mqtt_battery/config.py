@@ -499,46 +499,7 @@ def load_config() -> tuple[Config, argparse.Namespace]:
     if (args.chain or args.validate_topology) and not args.topology:
         parser.error("--chain and --validate-topology require --topology")
     if args.topology:
-        from .topology import load_topology  # optional capability; old path is unchanged
-
-        conflicts = {
-            "battery_count",
-            "capacity",
-            "cells_per_bms",
-            "temps_per_bms",
-            "bms_first",
-            "topic_prefix",
-            "telemetry_mode",
-            "instance",
-            "service_suffix",
-            "product_name",
-        }
-        conflicts.update(name for name in vars(args) if name.startswith("alarm_"))
-        if conflicts.intersection(vars(args)):
-            parser.error(
-                "topology cannot be combined with legacy inventory, identity or alarm overrides"
-            )
-        # A new manifest is self-contained. Only an explicitly chosen transport
-        # INI is read; ambient legacy battery settings cannot leak into it.
-        config = Config.from_file(args.config) if args.config else Config()
-        config.battery, config.dbus = BatteryConfig(), DbusConfig()
-        try:
-            chain = load_topology(args.topology, args.chain)
-        except (OSError, ValueError, TypeError) as error:
-            parser.error(str(error))
-        config.topology = chain
-        config.mqtt.topic_prefix = chain.topic_prefix
-        config.mqtt.telemetry_mode = "atomic"
-        config.battery.count = chain.member_count
-        config.battery.cells_per_bms = chain.members[0].cells
-        config.battery.temps_per_bms = max(member.temperatures for member in chain.members)
-        config.battery.bms_first = chain.members[0].bms_id
-        config.battery.capacity = chain.installed_capacity or 0.0
-        config.dbus.instance = chain.device_instance
-        config.dbus.service_suffix = chain.service_suffix
-        config.dbus.product_name = chain.product_name
-        _merge_mqtt_args(config, args)
-        config.validate()
+        config = _build_topology_config(parser, args)
         return config, args
 
     # Load from config file if specified
@@ -551,3 +512,48 @@ def load_config() -> tuple[Config, argparse.Namespace]:
     config = merge_config_and_args(config, args)
 
     return config, args
+
+
+def _build_topology_config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Config:
+    """Build the self-contained configuration for one explicitly chosen chain."""
+    from .topology import load_topology  # optional capability; old path is unchanged
+
+    conflicts = {
+        "battery_count",
+        "capacity",
+        "cells_per_bms",
+        "temps_per_bms",
+        "bms_first",
+        "topic_prefix",
+        "telemetry_mode",
+        "instance",
+        "service_suffix",
+        "product_name",
+    }
+    conflicts.update(name for name in vars(args) if name.startswith("alarm_"))
+    if conflicts.intersection(vars(args)):
+        parser.error(
+            "topology cannot be combined with legacy inventory, identity or alarm overrides"
+        )
+    # A new manifest is self-contained. Only an explicitly chosen transport
+    # INI is read; ambient legacy battery settings cannot leak into it.
+    config = Config.from_file(args.config) if args.config else Config()
+    config.battery, config.dbus = BatteryConfig(), DbusConfig()
+    try:
+        chain = load_topology(args.topology, args.chain)
+    except (OSError, ValueError, TypeError) as error:
+        parser.error(str(error))
+    config.topology = chain
+    config.mqtt.topic_prefix = chain.topic_prefix
+    config.mqtt.telemetry_mode = "atomic"
+    config.battery.count = chain.member_count
+    config.battery.cells_per_bms = chain.members[0].cells
+    config.battery.temps_per_bms = max(member.temperatures for member in chain.members)
+    config.battery.bms_first = chain.members[0].bms_id
+    config.battery.capacity = chain.installed_capacity or 0.0
+    config.dbus.instance = chain.device_instance
+    config.dbus.service_suffix = chain.service_suffix
+    config.dbus.product_name = chain.product_name
+    _merge_mqtt_args(config, args)
+    config.validate()
+    return config

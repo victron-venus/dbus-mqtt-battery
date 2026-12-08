@@ -9,7 +9,7 @@ import re
 import stat
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from dvcc import DvccProfile
 
@@ -167,16 +167,77 @@ def _protection(value: Any, output: str, members: tuple[MemberTopology, ...]) ->
             if member.max_discharge_current is not None
         ),
     )
-    return replace(
-        profile,
-        max_charge_current=charge,
-        max_discharge_current=discharge,
-        min_charge_current=min(
-            profile.min_charge_current,
-            charge * profile.charge_balance_factor,
-            charge * profile.imbalance_aggressive_factor,
+    return cast(
+        DvccProfile,
+        replace(
+            profile,
+            max_charge_current=charge,
+            max_discharge_current=discharge,
+            min_charge_current=min(
+                profile.min_charge_current,
+                charge * profile.charge_balance_factor,
+                charge * profile.imbalance_aggressive_factor,
+            ),
         ),
     )
+
+
+def _topic_prefix(source: Any) -> tuple[str, int]:
+    """Validate the source prefix and supported telemetry schema."""
+    row = _object(source, "source", {"topic_prefix", "telemetry_schema"})
+    prefix = _identifier(row["topic_prefix"], "topic_prefix", r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
+    if len(prefix) > 256:
+        raise ValueError("topic_prefix is too long")
+    return prefix, _integer(row["telemetry_schema"], "telemetry_schema", 1, 2)
+
+
+def _members(value: Any, schema: int) -> tuple[MemberTopology, ...]:
+    """Validate the explicit member inventory and its per-schema constraints."""
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_MEMBERS:
+        raise ValueError("a chain requires 1-4 explicitly configured members")
+    members = tuple(_member(member) for member in value)
+    if len({member.bms_id for member in members}) != len(members):
+        raise ValueError("member bms_id values must be unique within a source")
+    if schema == 1 and any(member.cells != 4 for member in members):
+        raise ValueError("schema 1 requires four cells per member")
+    return members
+
+
+def _product_name(product: Any) -> str:
+    """Require a printable product name within the D-Bus identity bounds."""
+    if not isinstance(product, str) or not 1 <= len(product) <= 80 or not product.isprintable():
+        raise ValueError("product_name must contain 1-80 printable characters")
+    return product
+
+
+def _require_aggregation(value: Any) -> None:
+    """Require every aggregation policy to be stated explicitly."""
+    policies = _object(value, "aggregation", {"current", "soc", "remaining_capacity"})
+    expected = {
+        "current": "voltage_weighted_bms_estimate",
+        "soc": "minimum_member",
+        "remaining_capacity": "minimum_remaining_ah",
+    }
+    if policies != expected:
+        raise ValueError("unsupported aggregation policy; all three policies must be explicit")
+
+
+def _require_managed_limits(
+    output: str,
+    profile: DvccProfile | None,
+    members: tuple[MemberTopology, ...],
+    voltage_limit: float | None,
+) -> None:
+    """Reject managed outputs without an explicit, consistent charge ceiling."""
+    if output != "managed":
+        return
+    if voltage_limit is None:
+        raise ValueError("managed output requires an explicit system_voltage_limit")
+    if (
+        profile is not None
+        and profile.cell_max_voltage * sum(m.cells for m in members) > voltage_limit
+    ):
+        raise ValueError("configured charge voltage exceeds system_voltage_limit")
 
 
 def _chain(value: Any) -> ChainTopology:
@@ -199,46 +260,18 @@ def _chain(value: Any) -> ChainTopology:
     identifier = _identifier(row["id"], "chain id", r"[a-z][a-z0-9_-]{0,63}")
     if row["connection"] != "series":
         raise ValueError("only explicit series connections are supported")
-    source = _object(row["source"], "source", {"topic_prefix", "telemetry_schema"})
-    prefix = _identifier(
-        source["topic_prefix"], "topic_prefix", r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*"
-    )
-    if len(prefix) > 256:
-        raise ValueError("topic_prefix is too long")
-    schema = _integer(source["telemetry_schema"], "telemetry_schema", 1, 2)
-    if not isinstance(row["members"], list) or not 1 <= len(row["members"]) <= MAX_MEMBERS:
-        raise ValueError("a chain requires 1-4 explicitly configured members")
-    members = tuple(_member(member) for member in row["members"])
-    if len({member.bms_id for member in members}) != len(members):
-        raise ValueError("member bms_id values must be unique within a source")
-    if schema == 1 and any(member.cells != 4 for member in members):
-        raise ValueError("schema 1 requires four cells per member")
+    prefix, schema = _topic_prefix(row["source"])
+    members = _members(row["members"], schema)
     suffix = _identifier(row["service_suffix"], "service_suffix", r"[A-Za-z_][A-Za-z0-9_]{0,63}")
     instance = _integer(row["device_instance"], "device_instance", 0, 65535)
-    product = row.get("product_name", identifier)
-    if not isinstance(product, str) or not 1 <= len(product) <= 80 or not product.isprintable():
-        raise ValueError("product_name must contain 1-80 printable characters")
-    policies = _object(row["aggregation"], "aggregation", {"current", "soc", "remaining_capacity"})
-    expected = {
-        "current": "voltage_weighted_bms_estimate",
-        "soc": "minimum_member",
-        "remaining_capacity": "minimum_remaining_ah",
-    }
-    if policies != expected:
-        raise ValueError("unsupported aggregation policy; all three policies must be explicit")
+    product = _product_name(row.get("product_name", identifier))
+    _require_aggregation(row["aggregation"])
     output = row["output"]
     if output not in ("offline", "managed"):
         raise ValueError("output must be offline or managed")
     profile = _protection(row["protection_profile"], output, members)
     voltage_limit = _positive(row.get("system_voltage_limit"), "system_voltage_limit")
-    if output == "managed":
-        if voltage_limit is None:
-            raise ValueError("managed output requires an explicit system_voltage_limit")
-        if (
-            profile is not None
-            and profile.cell_max_voltage * sum(m.cells for m in members) > voltage_limit
-        ):
-            raise ValueError("configured charge voltage exceeds system_voltage_limit")
+    _require_managed_limits(output, profile, members, voltage_limit)
     return ChainTopology(
         id=identifier,
         topic_prefix=prefix,

@@ -64,21 +64,22 @@ def _number(value: Any, name: str) -> float:
     return result
 
 
+def _matches(mapping: dict[str, Any], name: str, expected: int) -> bool:
+    """True only for an exact integer field equal to the expected mask or count."""
+    return type(mapping.get(name)) is int and mapping[name] == expected
+
+
 def _inventory(row: dict[str, Any], member: MemberTopology, schema: int) -> list:
     cells = row.get("cells")
     if not isinstance(cells, list) or len(cells) != member.cells:
         raise ValueError("cell array does not match configured inventory")
     expected = required_mask(member.cells)
     for name in ("seen_mask", "valid_mask"):
-        if type(row.get(name)) is not int or row[name] != expected:
+        if not _matches(row, name, expected):
             raise ValueError("ready frame has incomplete physical evidence")
-    if (schema == 2 or "required_mask" in row) and (
-        type(row.get("required_mask")) is not int or row["required_mask"] != expected
-    ):
+    if (schema == 2 or "required_mask" in row) and not _matches(row, "required_mask", expected):
         raise ValueError("producer required_mask does not match local inventory")
-    if (schema == 2 or "cell_count" in row) and (
-        type(row.get("cell_count")) is not int or row["cell_count"] != member.cells
-    ):
+    if (schema == 2 or "cell_count" in row) and not _matches(row, "cell_count", member.cells):
         raise ValueError("producer cell_count does not match local inventory")
     if (schema == 2 or "reported_cell_count" in row) and (
         _number(row.get("reported_cell_count"), "reported_cell_count") != member.cells
@@ -93,6 +94,15 @@ def _measurements(
     for name in ("voltage", "current", "soc"):
         battery.update(name, _number(row.get(name), name))
     battery.update("temperature", _temperature(row.get("temperature")))
+    _measure_temperatures(row, battery, member)
+    _measure_cells(cells, battery)
+    _measure_status(row, battery)
+    _measure_capacity(row, battery)
+
+
+def _measure_temperatures(
+    row: dict[str, Any], battery: BatteryData, member: MemberTopology
+) -> None:
     temperatures = row.get("temperatures")
     if temperatures is not None:
         if not isinstance(temperatures, list) or len(temperatures) != member.temperatures:
@@ -101,15 +111,24 @@ def _measurements(
             battery.update(f"temperature_{index}", _temperature(value))
     elif member.temperatures != 1:
         raise ValueError("missing configured temperatures")
+
+
+def _measure_cells(cells: list, battery: BatteryData) -> None:
     for index, value in enumerate(cells, 1):
         voltage = _number(value, "cell voltage")
         if voltage <= 0:
             raise ValueError("cell voltage must be positive")
         battery.update(f"cell_{index}", voltage)
+
+
+def _measure_status(row: dict[str, Any], battery: BatteryData) -> None:
     for name in ("charging", "discharging", "online"):
         if type(row.get(name)) is not bool:
             raise ValueError(f"missing {name} status")
         battery.update(name, row[name])
+
+
+def _measure_capacity(row: dict[str, Any], battery: BatteryData) -> None:
     for name, target in (("capacity", "capacity_remaining"), ("cycles", "cycles")):
         if name in row:
             try:
@@ -151,23 +170,35 @@ def decode_batteries(
     expected = {member.bms_id: (index, member) for index, member in enumerate(topology.members, 1)}
     seen: set[int] = set()
     for row in rows:
-        if not isinstance(row, dict) or type(row.get("id")) is not int:
-            raise ValueError("invalid physical BMS id")
-        identifier = row["id"]
-        if identifier not in expected or identifier in seen:
-            raise ValueError("unexpected or duplicate physical BMS id")
-        seen.add(identifier)
-        slot, member = expected[identifier]
-        cells = _inventory(row, member, topology.telemetry_schema)
-        age = _number(row.get("age_ms"), "age_ms") / 1000.0
-        if not 0 <= age < STALE_TIMEOUT:
-            raise ValueError("physical sample is expired")
-        battery = batteries[slot]
-        _measurements(row, battery, member, cells)
-        # Match the original physical observation time, never receipt time.
-        # pylint: disable-next=protected-access
-        battery._sample_times = {key: now - age for key in battery._sample_times}
-        battery.mark_sample_time(["charging", "discharging", "online"], now - age)
-        if not battery.is_valid():
-            raise ValueError("invalid or offline BMS in ready frame")
+        _decode_row(row, expected, seen, batteries, topology, now)
     return batteries
+
+
+def _decode_row(
+    row: Any,
+    expected: dict[int, tuple[int, MemberTopology]],
+    seen: set[int],
+    batteries: dict[int, BatteryData],
+    topology: ChainTopology,
+    now: float,
+) -> None:
+    """Validate and decode one member row into its preallocated battery slot."""
+    if not isinstance(row, dict) or type(row.get("id")) is not int:
+        raise ValueError("invalid physical BMS id")
+    identifier = row["id"]
+    if identifier not in expected or identifier in seen:
+        raise ValueError("unexpected or duplicate physical BMS id")
+    seen.add(identifier)
+    slot, member = expected[identifier]
+    cells = _inventory(row, member, topology.telemetry_schema)
+    age = _number(row.get("age_ms"), "age_ms") / 1000.0
+    if not 0 <= age < STALE_TIMEOUT:
+        raise ValueError("physical sample is expired")
+    battery = batteries[slot]
+    _measurements(row, battery, member, cells)
+    # Match the original physical observation time, never receipt time.
+    # pylint: disable-next=protected-access
+    battery._sample_times = {key: now - age for key in battery._sample_times}
+    battery.mark_sample_time(["charging", "discharging", "online"], now - age)
+    if not battery.is_valid():
+        raise ValueError("invalid or offline BMS in ready frame")
