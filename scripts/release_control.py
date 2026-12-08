@@ -429,34 +429,55 @@ class GitHub:
         if os.environ.get("RELEASE_REQUIRE_WORKFLOW_SCOPE"):
             self.verify_publication_permissions()
 
-    def create_release_once(self, body: JSONObject) -> JSONObject:
-        """Versioned create only: retain typed ambiguity, never replay the POST."""
+    def _create_request(self, body: JSONObject) -> subprocess.CompletedProcess[bytes]:
+        """Run the single create POST, translating a timeout without replaying it."""
         command = ["gh", "api", "--hostname", GITHUB_HOSTNAME, "--include",
                    "--method", "POST", "--input", "-", "--", f"{self.base}/releases"]
         try:
-            result = subprocess.run(  # nosec B603
+            return subprocess.run(  # nosec B603
                 command, input=json_bytes(body), capture_output=True, check=False, timeout=120,
             )
         except subprocess.TimeoutExpired as error:
             if self._create_denied(error.stdout or b"", error.stderr or b""):
                 raise GitHubError("Release create timed out with a denial") from error
             raise AmbiguousCreate("Release create response timed out") from error
-        denied = self._create_denied(result.stdout or b"", result.stderr or b"")
+
+    @classmethod
+    def _create_transport(cls, result: subprocess.CompletedProcess[bytes]) -> bool:
+        """Lost framing and transient transport failures never authorize a replay."""
         decode_failure = result.returncode == 1 and bool(re.search(
             rb"(?:^|:\s*)unexpected end of JSON input\s*$", result.stderr or b""))
-        transport = self._transient_read_failure(result) or decode_failure
+        return cls._transient_read_failure(result) or decode_failure
+
+    @classmethod
+    def _create_framing(
+        cls, result: subprocess.CompletedProcess[bytes], denied: bool, transport: bool
+    ) -> tuple[int, bytes]:
+        """Decode response framing, retaining typed ambiguity only when replay is unsafe."""
         try:
-            status, raw = github_http_response(result.stdout or b"")
+            return github_http_response(result.stdout or b"")
         except GitHubError as error:
             if transport and not denied:
                 raise AmbiguousCreate("Release create response framing was lost") from error
             raise GitHubError("Release create response framing failed") from error
-        if denied or 400 <= status < 500:
-            raise GitHubError("Release create was rejected")
-        if (status in {500, 502, 503, 504} and result.returncode in {0, 1}) or (
+
+    @staticmethod
+    def _create_outcome(status: int, returncode: int, transport: bool) -> None:
+        """Translate one confirmed create response into its required failure."""
+        if (status in {500, 502, 503, 504} and returncode in {0, 1}) or (
                 200 <= status < 300 and transport):
             raise AmbiguousCreate(f"Release create outcome is ambiguous (HTTP {status})")
-        require(result.returncode == 0 and status == 201, "Unexpected release create outcome")
+        require(returncode == 0 and status == 201, "Unexpected release create outcome")
+
+    def create_release_once(self, body: JSONObject) -> JSONObject:
+        """Versioned create only: retain typed ambiguity, never replay the POST."""
+        result = self._create_request(body)
+        denied = self._create_denied(result.stdout or b"", result.stderr or b"")
+        transport = self._create_transport(result)
+        status, raw = self._create_framing(result, denied, transport)
+        if denied or 400 <= status < 500:
+            raise GitHubError("Release create was rejected")
+        self._create_outcome(status, result.returncode, transport)
         return self._created_release(raw)
 
     @classmethod
