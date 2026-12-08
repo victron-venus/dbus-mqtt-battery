@@ -95,6 +95,19 @@ class DvccProfile:
     def __post_init__(self) -> None:
         if self.chemistry != "lifepo4":
             raise ValueError("only lifepo4 protection profiles are supported")
+        self._require_finite_numbers()
+        if min(self.max_charge_current, self.max_discharge_current, self.ccl_change_rate) <= 0:
+            raise ValueError("current ceilings and recovery rate must be positive")
+        self._require_ordered_thresholds()
+        self._require_factors()
+        taper_ceiling = self.max_charge_current * min(
+            self.charge_balance_factor, self.imbalance_aggressive_factor
+        )
+        if not 0 <= self.min_charge_current <= taper_ceiling:
+            raise ValueError("tail current must not exceed either charge taper ceiling")
+
+    def _require_finite_numbers(self) -> None:
+        """Reject non-numeric, non-finite or out-of-range profile values."""
         for item in fields(self):
             if item.name == "chemistry":
                 continue
@@ -111,8 +124,9 @@ class DvccProfile:
             # cell-count scaling and centivolt precision before publication.
             if not math.isfinite(float(value) * 12800):
                 raise ValueError(f"{item.name} exceeds the supported numeric range")
-        if min(self.max_charge_current, self.max_discharge_current, self.ccl_change_rate) <= 0:
-            raise ValueError("current ceilings and recovery rate must be positive")
+
+    def _require_ordered_thresholds(self) -> None:
+        """Require every threshold family to describe one ordered operating range."""
         if not (
             0
             < self.discharge_cell_cutoff
@@ -143,6 +157,9 @@ class DvccProfile:
             raise ValueError("temperature thresholds must have an ordered operating range")
         if not 0 <= self.soc_reduce_start < 100:
             raise ValueError("soc_reduce_start must be between zero and 100 exclusive")
+
+    def _require_factors(self) -> None:
+        """Require every taper factor to stay within its unit interval."""
         for name in (
             "charge_balance_factor",
             "imbalance_aggressive_factor",
@@ -156,11 +173,6 @@ class DvccProfile:
                 raise ValueError(f"{name} must be between zero and one")
         if self.charge_balance_factor == 0 or self.imbalance_aggressive_factor == 0:
             raise ValueError("charge taper factors must be positive")
-        taper_ceiling = self.max_charge_current * min(
-            self.charge_balance_factor, self.imbalance_aggressive_factor
-        )
-        if not 0 <= self.min_charge_current <= taper_ceiling:
-            raise ValueError("tail current must not exceed either charge taper ceiling")
 
     @classmethod
     def from_mapping(cls, values: dict[str, Any]) -> DvccProfile:
