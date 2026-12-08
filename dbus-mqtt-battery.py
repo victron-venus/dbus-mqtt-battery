@@ -83,6 +83,7 @@ from dvcc import (
     DVCC_MAX_DISCHARGE_CURRENT,
     DVCC_MIN_CHARGE_CURRENT,
     DvccController,
+    DvccProfile,
 )
 
 # Shared protocol identifiers keep publication and update paths consistent.
@@ -818,21 +819,29 @@ class DbusAggregateService:
             profile = self.mqtt.topology.protection_profile
             if profile is None:
                 raise ValueError("managed topology requires an explicit protection profile")
-            self._dbusservice[ALARM_PATH_LOW_VOLTAGE] = (
-                2
-                if voltage <= cell_count * profile.discharge_cell_cutoff
-                else 1
-                if voltage <= cell_count * profile.discharge_cell_start_limit
-                else 0
-            )
-            self._dbusservice[ALARM_PATH_HIGH_VOLTAGE] = (
-                2
-                if voltage >= cell_count * profile.cell_cutoff
-                else 1
-                if voltage >= cell_count * profile.cell_near_full
-                else 0
-            )
+            self._apply_profile_voltage_alarms(voltage, cell_count, profile)
             return
+        self._apply_legacy_voltage_alarms(voltage, cell_count)
+
+    def _apply_profile_voltage_alarms(
+        self, voltage: float, cell_count: int, profile: DvccProfile
+    ) -> None:
+        """Apply the commissioned protection thresholds to both voltage alarms."""
+        if voltage <= cell_count * profile.discharge_cell_cutoff:
+            self._dbusservice[ALARM_PATH_LOW_VOLTAGE] = 2
+        elif voltage <= cell_count * profile.discharge_cell_start_limit:
+            self._dbusservice[ALARM_PATH_LOW_VOLTAGE] = 1
+        else:
+            self._dbusservice[ALARM_PATH_LOW_VOLTAGE] = 0
+        if voltage >= cell_count * profile.cell_cutoff:
+            self._dbusservice[ALARM_PATH_HIGH_VOLTAGE] = 2
+        elif voltage >= cell_count * profile.cell_near_full:
+            self._dbusservice[ALARM_PATH_HIGH_VOLTAGE] = 1
+        else:
+            self._dbusservice[ALARM_PATH_HIGH_VOLTAGE] = 0
+
+    def _apply_legacy_voltage_alarms(self, voltage: float, cell_count: int) -> None:
+        """Apply LiFePO4 heuristic thresholds when no profile is configured."""
         expected_nominal = cell_count * 3.2  # LiFePO4 nominal
         expected_min = cell_count * 2.8
         expected_max = cell_count * 3.65

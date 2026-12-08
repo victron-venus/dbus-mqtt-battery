@@ -15,6 +15,7 @@ import types
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 # Executing this file must not import the package's D-Bus runtime before preflight.
 if not __package__:
@@ -24,7 +25,15 @@ if not __package__:
     _package.__path__ = [str(_root / "dbus_mqtt_battery")]
     sys.modules["dbus_mqtt_battery"] = _package
 
-from dbus_mqtt_battery.topology import decode_manifest, read_manifest_bytes
+from dbus_mqtt_battery.topology import (
+    ChainTopology,
+    decode_manifest,
+    read_manifest_bytes,
+)
+
+REGISTRY_FILENAME = "topology-services.json"
+
+DEFAULT_PACKAGE_ROOT = Path("/data/dbus-mqtt-battery")
 
 
 @dataclass(frozen=True)
@@ -81,7 +90,7 @@ class InstallPlan:
 
 
 def _registry(package_root: Path) -> dict:
-    path = package_root / "topology-services.json"
+    path = package_root / REGISTRY_FILENAME
     if path.is_symlink():
         raise ValueError("topology ownership registry must not be a symlink")
     if not path.exists():
@@ -174,7 +183,7 @@ def _check_paths(
 def build_plan(
     manifest: Path,
     *,
-    package_root: Path = Path("/data/dbus-mqtt-battery"),
+    package_root: Path = DEFAULT_PACKAGE_ROOT,
     service_root: Path = Path("/service"),
     log_root: Path = Path("/var/log"),
     options_dir: Path = Path("/data/setupOptions/dbus-mqtt-battery"),
@@ -190,49 +199,8 @@ def build_plan(
     digest = hashlib.sha256(payload).hexdigest()
     chains = decode_manifest(payload)
     owned = _registry(package_root)
-    services = []
-    broker_path = options_dir / "broker"
-    broker = broker_path.read_text().strip() if broker_path.exists() else "127.0.0.1"
-    if not broker or "\n" in broker or "\x00" in broker:
-        raise ValueError("broker must be one nonempty value")
-    for chain in chains:
-        name = f"dbus-mqtt-chain-{chain.id}"
-        snapshot = package_root / "service" / name / f"topology-{digest}.json"
-        argv = [
-            "python3",
-            "dbus-mqtt-battery.py",
-            "--broker",
-            broker,
-            "--topology",
-            str(snapshot),
-            "--chain",
-            chain.id,
-        ]
-        services.append(
-            ServicePlan(
-                name,
-                chain.id,
-                chain.service_suffix,
-                chain.device_instance,
-                tuple(member.cells for member in chain.members),
-                chain.output,
-                (
-                    chain.protection_profile.cell_max_voltage * chain.total_cells
-                    if chain.protection_profile
-                    else None
-                ),
-                chain.system_voltage_limit,
-                snapshot,
-                "#!/bin/sh\nexec 2>&1\ncd "
-                + shlex.quote(str(package_root))
-                + " || exit 1\nexec "
-                + shlex.join(argv)
-                + "\n",
-                "#!/bin/sh\nexec 2>&1\nexec "
-                + shlex.join(["multilog", "t", "s25000", "n4", str(log_root / name)])
-                + "\n",
-            )
-        )
+    broker = _broker(options_dir)
+    services = [_service_plan(chain, package_root, log_root, broker, digest) for chain in chains]
     names = {service.name for service in services}
     retired = set(owned) - names
     if retired:
@@ -241,6 +209,76 @@ def build_plan(
             + ", ".join(sorted(retired))
         )
     _check_paths(package_root, service_root, log_root, services)
+    _check_identity_conflicts(package_root, owned, services, live_identities)
+    return InstallPlan(
+        manifest,
+        digest,
+        payload,
+        package_root,
+        service_root,
+        log_root,
+        tuple(services),
+        live_identities is not None,
+    )
+
+
+def _broker(options_dir: Path) -> str:
+    """Read the single-line broker option, defaulting to the local address."""
+    broker_path = options_dir / "broker"
+    broker = broker_path.read_text().strip() if broker_path.exists() else "127.0.0.1"
+    if not broker or "\n" in broker or "\x00" in broker:
+        raise ValueError("broker must be one nonempty value")
+    return broker
+
+
+def _service_plan(
+    chain: ChainTopology, package_root: Path, log_root: Path, broker: str, digest: str
+) -> ServicePlan:
+    """Render one fully quoted launcher and logging run script for a chain."""
+    name = f"dbus-mqtt-chain-{chain.id}"
+    snapshot = package_root / "service" / name / f"topology-{digest}.json"
+    argv = [
+        "python3",
+        "dbus-mqtt-battery.py",
+        "--broker",
+        broker,
+        "--topology",
+        str(snapshot),
+        "--chain",
+        chain.id,
+    ]
+    return ServicePlan(
+        name,
+        chain.id,
+        chain.service_suffix,
+        chain.device_instance,
+        tuple(member.cells for member in chain.members),
+        chain.output,
+        (
+            chain.protection_profile.cell_max_voltage * chain.total_cells
+            if chain.protection_profile
+            else None
+        ),
+        chain.system_voltage_limit,
+        snapshot,
+        "#!/bin/sh\nexec 2>&1\ncd "
+        + shlex.quote(str(package_root))
+        + " || exit 1\nexec "
+        + shlex.join(argv)
+        + "\n",
+        "#!/bin/sh\nexec 2>&1\nexec "
+        + shlex.join(["multilog", "t", "s25000", "n4", str(log_root / name)])
+        + "\n",
+    )
+
+
+def _check_identity_conflicts(
+    package_root: Path,
+    owned: dict[str, Any],
+    services: Sequence[ServicePlan],
+    live_identities: dict[str, int] | None,
+) -> None:
+    """Reject identities already used by unowned or live supervised services."""
     for runner in (package_root / "service").glob("*/run"):
         if runner.parent.name in owned:
             continue
@@ -254,26 +292,17 @@ def build_plan(
                 raise ValueError(
                     f"identity conflicts with existing unowned service {runner.parent.name}"
                 )
-    if live_identities is not None:
-        for suffix, instance in live_identities.items():
-            for service in services:
-                owner = owned.get(service.name, {})
-                same_owned = (
-                    owner.get("service_suffix") == suffix == service.suffix
-                    and owner.get("device_instance") == instance == service.instance
-                )
-                if (suffix == service.suffix or instance == service.instance) and not same_owned:
-                    raise ValueError(f"identity conflicts with live battery service {suffix}")
-    return InstallPlan(
-        manifest,
-        digest,
-        payload,
-        package_root,
-        service_root,
-        log_root,
-        tuple(services),
-        live_identities is not None,
-    )
+    if live_identities is None:
+        return
+    for suffix, instance in live_identities.items():
+        for service in services:
+            owner = owned.get(service.name, {})
+            same_owned = (
+                owner.get("service_suffix") == suffix == service.suffix
+                and owner.get("device_instance") == instance == service.instance
+            )
+            if (suffix == service.suffix or instance == service.instance) and not same_owned:
+                raise ValueError(f"identity conflicts with live battery service {suffix}")
 
 
 def _atomic_write(path: Path, content: bytes, mode: int) -> None:
@@ -304,6 +333,39 @@ def apply_plan(plan: InstallPlan) -> None:
         plan.log_root,
         plan.services,
     )
+    files = _planned_files(plan)
+    previous = {
+        path: (path.read_bytes(), path.stat().st_mode & 0o777) if path.exists() else None
+        for path in files
+    }
+    written: list[Path] = []
+    links: list[Path] = []
+    directories: list[Path] = []
+    try:
+        _ensure_directory(plan.service_root, directories)
+        for service in plan.services:
+            _ensure_directory(plan.log_root / service.name, directories)
+        # Every launcher is complete before /service links appear. Existing
+        # supervisors and processes are never restarted or replaced here.
+        for path, (content, mode) in files.items():
+            _ensure_directory(path.parent, directories)
+            written.append(path)
+            _atomic_write(path, content, mode)
+        _link_services(plan, links)
+    except OSError as error:
+        if links:
+            # svscan may already have started a newly linked service. Preserve
+            # its complete runtime paths; another preflight/apply reconciles links.
+            raise RuntimeError(
+                "service activation interrupted after launchers completed; "
+                "preserved state requires another preflight/apply"
+            ) from error
+        _rollback(written, previous, directories)
+        raise
+
+
+def _planned_files(plan: InstallPlan) -> dict[Path, tuple[bytes, int]]:
+    """Collect every owned file and mode without touching installation state."""
     files: dict[Path, tuple[bytes, int]] = {}
     for service in plan.services:
         # The launcher can safely switch generations in one atomic replacement.
@@ -313,7 +375,6 @@ def apply_plan(plan: InstallPlan) -> None:
                 raise ValueError(f"commissioned topology snapshot differs: {service.snapshot}")
         else:
             files[service.snapshot] = (plan.manifest_bytes, 0o600)
-    for service in plan.services:
         target = plan.package_root / "service" / service.name
         files[target / "log/run"] = (service.log_run.encode(), 0o755)
     registry = {
@@ -329,7 +390,7 @@ def apply_plan(plan: InstallPlan) -> None:
             for service in plan.services
         },
     }
-    files[plan.package_root / "topology-services.json"] = (
+    files[plan.package_root / REGISTRY_FILENAME] = (
         (json.dumps(registry, indent=2) + "\n").encode(),
         0o600,
     )
@@ -343,55 +404,41 @@ def apply_plan(plan: InstallPlan) -> None:
         # ancillary files are ready, even if a supervisor restarts meanwhile.
         target = plan.package_root / "service" / service.name
         files[target / "run"] = (service.run.encode(), 0o755)
-    previous = {
-        path: (path.read_bytes(), path.stat().st_mode & 0o777) if path.exists() else None
-        for path in files
-    }
-    written: list[Path] = []
-    links: list[Path] = []
-    directories: list[Path] = []
+    return files
 
-    def ensure_directory(path: Path) -> None:
-        missing = []
-        current = path
-        while not current.exists():
-            missing.append(current)
-            current = current.parent
-        path.mkdir(parents=True, exist_ok=True)
-        directories.extend(reversed(missing))
 
-    try:
-        ensure_directory(plan.service_root)
-        for service in plan.services:
-            ensure_directory(plan.log_root / service.name)
-        # Every launcher is complete before /service links appear. Existing
-        # supervisors and processes are never restarted or replaced here.
-        for path, (content, mode) in files.items():
-            ensure_directory(path.parent)
-            written.append(path)
-            _atomic_write(path, content, mode)
-        for service in plan.services:
-            link = plan.service_root / service.name
-            if not link.is_symlink():
-                link.symlink_to(plan.package_root / "service" / service.name)
-                links.append(link)
-    except OSError as error:
-        if links:
-            # svscan may already have started a newly linked service. Preserve
-            # its complete runtime paths; another preflight/apply reconciles links.
-            raise RuntimeError(
-                "service activation interrupted after launchers completed; "
-                "preserved state requires another preflight/apply"
-            ) from error
-        for path in reversed(written):
-            old = previous[path]
-            if old is None:
-                path.unlink(missing_ok=True)
-            else:
-                _atomic_write(path, old[0], old[1])
-        for directory in reversed(directories):
-            directory.rmdir()
-        raise
+def _ensure_directory(path: Path, directories: list[Path]) -> None:
+    """Create a directory tree and record the directories this run created."""
+    missing = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        current = current.parent
+    path.mkdir(parents=True, exist_ok=True)
+    directories.extend(reversed(missing))
+
+
+def _link_services(plan: InstallPlan, links: list[Path]) -> None:
+    """Link each complete launcher into the supervisor service root."""
+    for service in plan.services:
+        link = plan.service_root / service.name
+        if not link.is_symlink():
+            link.symlink_to(plan.package_root / "service" / service.name)
+            links.append(link)
+
+
+def _rollback(
+    written: list[Path], previous: dict[Path, tuple[bytes, int] | None], directories: list[Path]
+) -> None:
+    """Restore pre-run bytes and remove directories created by this run."""
+    for path in reversed(written):
+        old = previous[path]
+        if old is None:
+            path.unlink(missing_ok=True)
+        else:
+            _atomic_write(path, old[0], old[1])
+    for directory in reversed(directories):
+        directory.rmdir()
 
 
 def _require_quiescent(service: Path) -> None:
@@ -402,27 +449,37 @@ def _require_quiescent(service: Path) -> None:
         if directory.is_symlink() or status.is_symlink() or ok.is_symlink():
             raise ValueError("supervisor state must not be symlinked for retirement")
         if status.exists():
-            data = status.read_bytes()
-            # daemontools 18-byte status: TAI64N[12], little-endian child PID[4], flags[2].
-            if len(data) != 18 or int.from_bytes(data[12:16], "little") != 0:
-                raise ValueError(f"service child is not confirmed stopped: {service.name}")
-        try:
-            descriptor = os.open(ok, os.O_WRONLY | os.O_NONBLOCK)
-        except FileNotFoundError:
-            continue
-        except OSError as error:
-            if error.errno == errno.ENXIO:
-                continue
-            raise
-        else:
-            os.close(descriptor)
+            _require_stopped_child(service, status)
+        if _supervisor_running(ok):
             raise ValueError(f"supervisor is still running: {service.name}")
+
+
+def _require_stopped_child(service: Path, status: Path) -> None:
+    """Reject a status file that still records a live child process."""
+    data = status.read_bytes()
+    # daemontools 18-byte status: TAI64N[12], little-endian child PID[4], flags[2].
+    if len(data) != 18 or int.from_bytes(data[12:16], "little") != 0:
+        raise ValueError(f"service child is not confirmed stopped: {service.name}")
+
+
+def _supervisor_running(ok: Path) -> bool:
+    """Probe the supervisor control pipe without writing to it."""
+    try:
+        descriptor = os.open(ok, os.O_WRONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        if error.errno == errno.ENXIO:
+            return False
+        raise
+    os.close(descriptor)
+    return True
 
 
 def retire_service(
     chain_id: str,
     *,
-    package_root: Path = Path("/data/dbus-mqtt-battery"),
+    package_root: Path = DEFAULT_PACKAGE_ROOT,
     service_root: Path = Path("/service"),
 ) -> Path:
     """Explicitly retire one stopped owned service; retain its state for rollback."""
@@ -448,7 +505,7 @@ def retire_service(
     del owned[name]
     try:
         _atomic_write(
-            package_root / "topology-services.json",
+            package_root / REGISTRY_FILENAME,
             (json.dumps({"config_version": 1, "services": owned}, indent=2) + "\n").encode(),
             0o600,
         )
@@ -458,7 +515,7 @@ def retire_service(
     return destination
 
 
-def require_no_owned_services(package_root: Path = Path("/data/dbus-mqtt-battery")) -> None:
+def require_no_owned_services(package_root: Path = DEFAULT_PACKAGE_ROOT) -> None:
     """Prevent legacy uninstall from silently abandoning topology-owned services."""
     if _registry(package_root):
         raise ValueError("explicitly retire every topology service with --retire before uninstall")

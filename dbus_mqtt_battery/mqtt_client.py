@@ -325,55 +325,14 @@ class MqttBatteryClient:
     def _process_telemetry(self, payload: str) -> None:
         """Accept one ordered, complete producer frame under the aggregate lock."""
         try:
-            if self.topology is not None:
-                from . import telemetry_v2
-
-                frame, boot_id, sequence = telemetry_v2.decode_header(payload, self.topology)
-            else:
-                frame, boot_id, sequence = decode_header(payload)
-            if boot_id in self._retired_boot_ids or (
-                boot_id == self._boot_id and sequence <= self._sequence
-            ):
+            frame, boot_id, sequence = self._decode_frame_header(payload)
+            if self._rejects_frame(boot_id, sequence):
                 return
-            if self._boot_id is not None and self._boot_id != boot_id:
-                if len(self._retired_boot_ids) >= MAX_RETIRED_BOOT_IDS:
-                    # Never evict replay protection to admit a new producer.
-                    # Retain only the already accepted evidence and its expiry;
-                    # the current session can still send newer frames.
-                    reason = "Producer-session history full; restart driver to admit a new boot"
-                    if self.topology:
-                        self._invalidate_samples(reason)
-                        return
-                    if self.telemetry_error != reason:
-                        logger.warning("%s", reason)
-                    self.telemetry_error = reason
-                    self.telemetry_partial = True
-                    return
-                self._retired_boot_ids.add(self._boot_id)
-                self._boot_ready = False
+            if not self._admit_boot(boot_id):
+                return
             self._boot_id, self._sequence = boot_id, sequence
-            if frame["ready"]:
-                if self.topology is not None:
-                    batteries = telemetry_v2.decode_batteries(frame, self.topology, monotonic())
-                else:
-                    batteries = decode_batteries(
-                        frame, self.battery_count, self.bms_first, self.cells_per_bms, monotonic()
-                    )
-                self._has_full_snapshot = True
-                self._boot_ready = True
-                self.telemetry_partial = False
-            elif self.topology is not None:
-                self._invalidate_samples(
-                    "Incomplete topology frame; every configured member is required"
-                )
-                return
-            elif self._has_full_snapshot:
-                batteries = merge_partial(
-                    frame, self.batteries, self.bms_first, monotonic(), refresh=self._boot_ready
-                )
-                self.telemetry_partial = True
-            else:
-                self._invalidate_samples("Waiting for first complete physical BMS frame")
+            batteries = self._decode_frame_batteries(frame)
+            if batteries is None:
                 return
             self.batteries = batteries
             self._total_updated.clear()
@@ -383,6 +342,70 @@ class MqttBatteryClient:
         except (ValueError, TypeError, KeyError, OverflowError) as error:
             self._invalidate_samples(f"Rejected atomic telemetry: {error}")
             logger.warning("%s", self.telemetry_error)
+
+    def _decode_frame_header(self, payload: str) -> tuple[dict[str, Any], str, int]:
+        """Decode the freshness header with the topology-aware or legacy schema."""
+        if self.topology is not None:
+            from . import telemetry_v2
+
+            return telemetry_v2.decode_header(payload, self.topology)
+        return decode_header(payload)
+
+    def _rejects_frame(self, boot_id: str, sequence: int) -> bool:
+        """Reject replay and frames from an already retired producer session."""
+        return boot_id in self._retired_boot_ids or (
+            boot_id == self._boot_id and sequence <= self._sequence
+        )
+
+    def _admit_boot(self, boot_id: str) -> bool:
+        """Retire the previous session; refuse a new boot once history is full."""
+        if self._boot_id is None or self._boot_id == boot_id:
+            return True
+        if len(self._retired_boot_ids) < MAX_RETIRED_BOOT_IDS:
+            self._retired_boot_ids.add(self._boot_id)
+            self._boot_ready = False
+            return True
+        # Never evict replay protection to admit a new producer.
+        # Retain only the already accepted evidence and its expiry;
+        # the current session can still send newer frames.
+        reason = "Producer-session history full; restart driver to admit a new boot"
+        if self.topology:
+            self._invalidate_samples(reason)
+            return False
+        if self.telemetry_error != reason:
+            logger.warning("%s", reason)
+        self.telemetry_error = reason
+        self.telemetry_partial = True
+        return False
+
+    def _decode_frame_batteries(self, frame: dict[str, Any]) -> dict[int, BatteryData] | None:
+        """Decode or merge one frame, or invalidate samples when it cannot supply data."""
+        if frame["ready"]:
+            if self.topology is not None:
+                from . import telemetry_v2
+
+                batteries = telemetry_v2.decode_batteries(frame, self.topology, monotonic())
+            else:
+                batteries = decode_batteries(
+                    frame, self.battery_count, self.bms_first, self.cells_per_bms, monotonic()
+                )
+            self._has_full_snapshot = True
+            self._boot_ready = True
+            self.telemetry_partial = False
+            return batteries
+        if self.topology is not None:
+            self._invalidate_samples(
+                "Incomplete topology frame; every configured member is required"
+            )
+            return None
+        if self._has_full_snapshot:
+            batteries = merge_partial(
+                frame, self.batteries, self.bms_first, monotonic(), refresh=self._boot_ready
+            )
+            self.telemetry_partial = True
+            return batteries
+        self._invalidate_samples("Waiting for first complete physical BMS frame")
+        return None
 
     def missing_data_reason(self) -> str:
         """Describe absent or expired physical readings under the snapshot lock."""
@@ -427,38 +450,56 @@ class MqttBatteryClient:
         """
         all_cells_with_id: list[tuple[int, float]] = []
         cells_per_bms = self.cells_per_bms
-        temps_per_bms = self.temps_per_bms
-
-        pending_temps: list[tuple[int, int, float]] = []  # battery_id, temp_idx, temp
-        all_temp_values: list[float] = []
-        oversized = False
-
         for batt in valid_batts:
             self._append_cell_voltages(batt, cells_per_bms, all_cells_with_id)
-            if self.topology:
-                temps_per_bms = self.topology.members[batt["battery_id"] - 1].temperatures
-            for temp_idx, temp in batt["temperatures"].items():
-                if temp > -40:
-                    all_temp_values.append(temp)
-                    if temp_idx > temps_per_bms:
-                        oversized = True
-                        logger.error(
-                            "temperature index %s exceeds temps_per_bms=%s for battery %s; "
-                            "set temps_per_bms >= densest BMS sensor count "
-                            "(IDs withheld to avoid collisions; extrema values still computed)",
-                            temp_idx,
-                            temps_per_bms,
-                            batt["battery_id"],
-                        )
-                    else:
-                        pending_temps.append((batt["battery_id"], temp_idx, temp))
 
-        all_temps_with_id: list[tuple[int, float]] = []
+        pending_temps, all_temp_values, oversized, temps_per_bms = self._collect_temperatures(
+            valid_batts
+        )
         if oversized:
             # Undersized stride: do not emit any temperature IDs (would collide /
             # mix packs). Values remain in all_temp_values for extrema.
-            return all_cells_with_id, all_temps_with_id, all_temp_values, False
+            return all_cells_with_id, [], all_temp_values, False
 
+        all_temps_with_id = self._temperature_ids(pending_temps, temps_per_bms)
+        if all_temps_with_id is None:
+            return all_cells_with_id, [], all_temp_values, False
+        return all_cells_with_id, all_temps_with_id, all_temp_values, True
+
+    def _collect_temperatures(
+        self, valid_batts: list[dict[str, Any]]
+    ) -> tuple[list[tuple[int, int, float]], list[float], bool, int]:
+        """Return pending readings, valid values, an undersized stride and its final value."""
+        temps_per_bms = self.temps_per_bms
+        pending_temps: list[tuple[int, int, float]] = []  # battery_id, temp_idx, temp
+        all_temp_values: list[float] = []
+        oversized = False
+        for batt in valid_batts:
+            if self.topology:
+                temps_per_bms = self.topology.members[batt["battery_id"] - 1].temperatures
+            for temp_idx, temp in batt["temperatures"].items():
+                if temp <= -40:
+                    continue
+                all_temp_values.append(temp)
+                if temp_idx > temps_per_bms:
+                    oversized = True
+                    logger.error(
+                        "temperature index %s exceeds temps_per_bms=%s for battery %s; "
+                        "set temps_per_bms >= densest BMS sensor count "
+                        "(IDs withheld to avoid collisions; extrema values still computed)",
+                        temp_idx,
+                        temps_per_bms,
+                        batt["battery_id"],
+                    )
+                else:
+                    pending_temps.append((batt["battery_id"], temp_idx, temp))
+        return pending_temps, all_temp_values, oversized, temps_per_bms
+
+    def _temperature_ids(
+        self, pending_temps: list[tuple[int, int, float]], temps_per_bms: int
+    ) -> list[tuple[int, float]] | None:
+        """Map pending readings to global IDs, or None on a collision."""
+        all_temps_with_id: list[tuple[int, float]] = []
         seen_ids: set[int] = set()
         for battery_id, temp_idx, temp in pending_temps:
             global_id = (
@@ -473,11 +514,10 @@ class MqttBatteryClient:
                     global_id,
                     temps_per_bms,
                 )
-                return all_cells_with_id, [], all_temp_values, False
+                return None
             seen_ids.add(global_id)
             all_temps_with_id.append((global_id, temp))
-
-        return all_cells_with_id, all_temps_with_id, all_temp_values, True
+        return all_temps_with_id
 
     @staticmethod
     def _cell_extremes(
@@ -512,25 +552,7 @@ class MqttBatteryClient:
         In that case total_current stays 0 and D-Bus showed 0A — use per-BMS current instead.
         """
         if self.topology is not None:
-            voltage = sum(b["voltage"] for b in valid_batts)
-            power = sum(b["voltage"] * b["current"] for b in valid_batts)
-            current = power / voltage
-            soc = min(b["soc"] for b in valid_batts)
-            temperature = sum(b["temperature"] for b in valid_batts) / len(valid_batts)
-            # Optional Ah evidence must be fresh on every physical member.
-            remaining = [b["capacity_remaining"] for b in valid_batts]
-            capacity = min(remaining) if all(value is not None for value in remaining) else None
-            if (
-                capacity is not None
-                and self.installed_capacity > 0
-                and capacity > self.installed_capacity
-            ):
-                capacity = None
-            if not all(
-                math.isfinite(value) for value in (voltage, current, power, soc, temperature)
-            ):
-                raise ValueError("non-finite topology aggregate")
-            return voltage, current, power, soc, capacity
+            return self._topology_totals(valid_batts)
         if totals is None:
             totals = self._fresh_totals()
 
@@ -557,6 +579,28 @@ class MqttBatteryClient:
         capacity = totals.get("total_capacity", total_capacity_remaining)
         if capacity < 0:
             capacity = total_capacity_remaining
+        return voltage, current, power, soc, capacity
+
+    def _topology_totals(
+        self, valid_batts: list[dict[str, Any]]
+    ) -> tuple[float, float, float, float, float | None]:
+        """Aggregate a commissioned series chain from per-member readings."""
+        voltage = sum(b["voltage"] for b in valid_batts)
+        power = sum(b["voltage"] * b["current"] for b in valid_batts)
+        current = power / voltage
+        soc = min(b["soc"] for b in valid_batts)
+        temperature = sum(b["temperature"] for b in valid_batts) / len(valid_batts)
+        # Optional Ah evidence must be fresh on every physical member.
+        remaining = [b["capacity_remaining"] for b in valid_batts]
+        capacity = min(remaining) if all(value is not None for value in remaining) else None
+        if (
+            capacity is not None
+            and self.installed_capacity > 0
+            and capacity > self.installed_capacity
+        ):
+            capacity = None
+        if not all(math.isfinite(value) for value in (voltage, current, power, soc, temperature)):
+            raise ValueError("non-finite topology aggregate")
         return voltage, current, power, soc, capacity
 
     def _fresh_totals(self) -> dict[str, float]:
