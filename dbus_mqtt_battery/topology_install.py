@@ -279,30 +279,52 @@ def _check_identity_conflicts(
     live_identities: dict[str, int] | None,
 ) -> None:
     """Reject identities already used by unowned or live supervised services."""
+    _check_unowned_conflicts(package_root, owned, services)
+    _check_live_conflicts(owned, services, live_identities)
+
+
+def _same_identity(
+    name: str, suffix: str | None, instance: int | None, service: ServicePlan
+) -> bool:
+    """True when an existing launcher already claims this service identity."""
+    return name == service.name or suffix == service.suffix or instance == service.instance
+
+
+def _check_unowned_conflicts(
+    package_root: Path, owned: dict[str, Any], services: Sequence[ServicePlan]
+) -> None:
+    """Reject launchers outside the ownership registry that claim a new identity."""
     for runner in (package_root / "service").glob("*/run"):
         if runner.parent.name in owned:
             continue
         suffix, instance = _runner_identity(runner)
-        for service in services:
-            if (
-                runner.parent.name == service.name
-                or suffix == service.suffix
-                or instance == service.instance
-            ):
-                raise ValueError(
-                    f"identity conflicts with existing unowned service {runner.parent.name}"
-                )
+        if any(_same_identity(runner.parent.name, suffix, instance, s) for s in services):
+            raise ValueError(
+                f"identity conflicts with existing unowned service {runner.parent.name}"
+            )
+
+
+def _live_conflict(owned: dict[str, Any], service: ServicePlan, suffix: str, instance: int) -> bool:
+    """True when a live identity is not already owned by this same service."""
+    owner = owned.get(service.name, {})
+    same_owned = (
+        owner.get("service_suffix") == suffix == service.suffix
+        and owner.get("device_instance") == instance == service.instance
+    )
+    return (suffix == service.suffix or instance == service.instance) and not same_owned
+
+
+def _check_live_conflicts(
+    owned: dict[str, Any],
+    services: Sequence[ServicePlan],
+    live_identities: dict[str, int] | None,
+) -> None:
+    """Reject live battery identities that a new launcher would shadow."""
     if live_identities is None:
         return
     for suffix, instance in live_identities.items():
-        for service in services:
-            owner = owned.get(service.name, {})
-            same_owned = (
-                owner.get("service_suffix") == suffix == service.suffix
-                and owner.get("device_instance") == instance == service.instance
-            )
-            if (suffix == service.suffix or instance == service.instance) and not same_owned:
-                raise ValueError(f"identity conflicts with live battery service {suffix}")
+        if any(_live_conflict(owned, service, suffix, instance) for service in services):
+            raise ValueError(f"identity conflicts with live battery service {suffix}")
 
 
 def _atomic_write(path: Path, content: bytes, mode: int) -> None:
