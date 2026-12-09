@@ -85,7 +85,7 @@ while IFS= read -r line; do
 
         # Check if the app name is in the entry
         for i in "${!appNamesArray[@]}"; do
-            if [ "${appNamesArray[$i]}" == "$1" ]; then
+            if [[ "${appNamesArray[$i]}" == "$1" ]]; then
                 # Remove the app name from the entry
                 unset "appNamesArray[$i]"
 
@@ -101,14 +101,14 @@ while IFS= read -r line; do
                         echo "Unmounting bind overlay for ${configDir}"
                         umount "$configDir"
                         if [[ $? -ne 0 ]]; then
-                            echo "ERROR: Could not unmount bind overlay for ${configDir}"
+                            echo "ERROR: Could not unmount bind overlay for ${configDir}" >&2
                         fi
                     fi
                     if mountpoint -q "${path}/$overlayName/merged"; then
                         echo "Unmounting overlay for ${configDir}"
                         umount "${path}/$overlayName/merged"
                         if [[ $? -ne 0 ]]; then
-                            echo "ERROR: Could not unmount overlay for ${configDir}"
+                            echo "ERROR: Could not unmount overlay for ${configDir}" >&2
                         fi
                     fi
                 else

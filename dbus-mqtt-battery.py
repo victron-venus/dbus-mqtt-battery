@@ -25,10 +25,11 @@ Usage:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
-from time import sleep, time
+from time import monotonic, sleep, time
 from typing import Any
 
 # Add Victron library path
@@ -82,7 +83,27 @@ from dvcc import (
     DVCC_MAX_DISCHARGE_CURRENT,
     DVCC_MIN_CHARGE_CURRENT,
     DvccController,
+    DvccProfile,
 )
+
+# Shared protocol identifiers keep publication and update paths consistent.
+DBUS_CAPACITY_PATH = "/Capacity"
+DBUS_MIN_CELL_VOLTAGE_PATH = "/System/MinCellVoltage"
+DBUS_MAX_CELL_VOLTAGE_PATH = "/System/MaxCellVoltage"
+DBUS_VOLTAGE_SUM_PATH = "/Voltages/Sum"
+DBUS_VOLTAGE_DIFF_PATH = "/Voltages/Diff"
+DBUS_ALLOW_CHARGE_PATH = "/Io/AllowToCharge"
+DBUS_ALLOW_DISCHARGE_PATH = "/Io/AllowToDischarge"
+DBUS_TELEMETRY_STATE_PATH = "/Info/TelemetryState"
+DBUS_TELEMETRY_SOURCE_PATH = "/Info/TelemetrySource"
+DBUS_TELEMETRY_PARTIAL_PATH = "/Info/TelemetryPartial"
+DBUS_MISSING_DATA_PATH = "/Info/MissingData"
+DBUS_DATA_COMPLETE_PATH = "/Info/DataComplete"
+DBUS_DATA_AGE_PATH = "/Info/DataAge"
+DBUS_LAST_MEASUREMENT_PATH = "/Info/LastMeasurementMonotonic"
+DBUS_MAX_CHARGE_CURRENT_PATH = "/Info/MaxChargeCurrent"
+DBUS_MAX_DISCHARGE_CURRENT_PATH = "/Info/MaxDischargeCurrent"
+CELL_VOLTAGE_FORMAT = "%.3fV"
 
 # Logging setup
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -136,29 +157,72 @@ class DbusAggregateService:
         self.device_instance = device_instance
         self.product_name = product_name
         self.config = config if config is not None else Config()
+        if mqtt_client.topology and mqtt_client.topology.output != "managed":
+            raise ValueError("offline topology cannot register a D-Bus battery service")
+        if mqtt_client.topology:
+            from dataclasses import replace
+
+            profile = mqtt_client.topology.protection_profile
+            if profile is None:
+                raise ValueError("managed topology requires an explicit protection profile")
+            self.config = replace(
+                self.config,
+                battery=replace(
+                    self.config.battery,
+                    alarm_low_cell_critical=profile.discharge_cell_cutoff,
+                    alarm_low_cell_voltage=profile.discharge_cell_start_limit,
+                    alarm_high_cell_critical=profile.cell_cutoff,
+                    alarm_high_cell_voltage=profile.cell_near_full,
+                    alarm_cell_imbalance=profile.imbalance_aggressive,
+                    alarm_low_temp=profile.temp_full_current_min,
+                    alarm_low_temp_critical=profile.temp_stop_charge,
+                    alarm_high_temp=profile.temp_full_current_max,
+                    alarm_high_temp_critical=profile.temp_stop_charge_high,
+                ),
+            )
 
         # Initialize DVCC controller for dynamic current limiting
-        total_cells = mqtt_client.battery_count * mqtt_client.cells_per_bms
-        self.dvcc = DvccController(total_cells, mqtt_client.battery_count)
+        total_cells = mqtt_client.total_cells
+        self.dvcc = DvccController(
+            total_cells,
+            mqtt_client.battery_count,
+            profile=mqtt_client.topology.protection_profile if mqtt_client.topology else None,
+        )
+        self._control_profile = (
+            mqtt_client.topology.protection_profile if mqtt_client.topology else None
+        )
         self.dvcc_log_interval = 30  # Log DVCC status every N seconds
         self.last_dvcc_log = 0.0
         self._soc_alarm_log_state: int | None = None
         self._soc_alarm_log_time = 0.0
         self._comm_alarm_active = False  # For log-on-transition of CommunicationError
+        self._has_ready_data = False
+        self._previous_limits: tuple[float, float] | None = None
 
         service_name = f"com.victronenergy.battery.{service_suffix}"
         self._dbusservice = VeDbusService(service_name, get_bus(), register=False)
 
         self._setup_paths()
-        self._set_unavailable(None)
+        # Prepare the first truthful snapshot before announcing the service.
+        # A restart with ready data must not briefly advertise a zero DCL.
+        self.update()
         self._dbusservice.register()
         logger.info("D-Bus service registered: %s", service_name)
         logger.info(
             "DVCC enabled: %d cells, CVL=%.1fV, CCL max=%sA, DCL max=%sA",
             total_cells,
-            DVCC_CELL_MAX_VOLTAGE * total_cells,
-            DVCC_MAX_CHARGE_CURRENT,
-            DVCC_MAX_DISCHARGE_CURRENT,
+            (
+                self._control_profile.cell_max_voltage
+                if self._control_profile
+                else DVCC_CELL_MAX_VOLTAGE
+            )
+            * total_cells,
+            self._control_profile.max_charge_current
+            if self._control_profile
+            else DVCC_MAX_CHARGE_CURRENT,
+            self._control_profile.max_discharge_current
+            if self._control_profile
+            else DVCC_MAX_DISCHARGE_CURRENT,
         )
 
     def _setup_paths(self):
@@ -181,7 +245,7 @@ class DbusAggregateService:
         # State of charge
         self._dbusservice.add_path("/Soc", None, writeable=True)
         self._dbusservice.add_path(
-            "/Capacity",
+            DBUS_CAPACITY_PATH,
             None,
             writeable=True,
             gettextcallback=_gettext_fmt("%.1fAh"),
@@ -206,40 +270,40 @@ class DbusAggregateService:
             "/System/BatteriesSeries", self.mqtt.battery_count, writeable=True
         )
         self._dbusservice.add_path(
-            "/System/NrOfCellsPerBattery", self.mqtt.cells_per_bms, writeable=True
+            "/System/NrOfCellsPerBattery", self.mqtt.uniform_cells_per_bms, writeable=True
         )
 
         # Cell voltages (GUI v2)
         self._dbusservice.add_path(
-            "/System/MinCellVoltage",
+            DBUS_MIN_CELL_VOLTAGE_PATH,
             None,
             writeable=True,
-            gettextcallback=_gettext_fmt("%.3fV"),
+            gettextcallback=_gettext_fmt(CELL_VOLTAGE_FORMAT),
         )
         self._dbusservice.add_path("/System/MinVoltageCellId", None, writeable=True)
         self._dbusservice.add_path(
-            "/System/MaxCellVoltage",
+            DBUS_MAX_CELL_VOLTAGE_PATH,
             None,
             writeable=True,
-            gettextcallback=_gettext_fmt("%.3fV"),
+            gettextcallback=_gettext_fmt(CELL_VOLTAGE_FORMAT),
         )
         self._dbusservice.add_path("/System/MaxVoltageCellId", None, writeable=True)
         self._dbusservice.add_path(
-            "/Voltages/Sum",
+            DBUS_VOLTAGE_SUM_PATH,
             None,
             writeable=True,
             gettextcallback=_gettext_fmt("%.2fV"),
         )
         self._dbusservice.add_path(
-            "/Voltages/Diff",
+            DBUS_VOLTAGE_DIFF_PATH,
             None,
             writeable=True,
-            gettextcallback=_gettext_fmt("%.3fV"),
+            gettextcallback=_gettext_fmt(CELL_VOLTAGE_FORMAT),
         )
 
         # Individual cell voltages for GUI v2
         # Total cells = battery_count × cells_per_battery
-        total_cells = self.mqtt.battery_count * self.mqtt.cells_per_bms
+        total_cells = self.mqtt.total_cells
 
         # Add /System/NrOfCells - required for GUI v2 to know how many cells to display
         self._dbusservice.add_path("/System/NrOfCells", total_cells, writeable=True)
@@ -250,7 +314,7 @@ class DbusAggregateService:
                 f"/Cell/{i}/Voltage",
                 None,
                 writeable=True,
-                gettextcallback=_gettext_fmt("%.3fV"),
+                gettextcallback=_gettext_fmt(CELL_VOLTAGE_FORMAT),
             )
             # Balancing status per cell (for color coding in GUI)
             self._dbusservice.add_path(f"/Cell/{i}/Balance", None, writeable=True)
@@ -261,17 +325,27 @@ class DbusAggregateService:
                 f"/Voltages/Cell{i}",
                 None,
                 writeable=True,
-                gettextcallback=_gettext_fmt("%.3fV"),
+                gettextcallback=_gettext_fmt(CELL_VOLTAGE_FORMAT),
             )
             self._dbusservice.add_path(f"/Balances/Cell{i}", None, writeable=True)
 
         # Temperature sensors (dbus-serialbattery format)
         # Temperature1..4 = individual battery temperatures
         # Note: /Dc/0/Temperature is already added above
-        for i in range(1, 5):  # Temperature1..Temperature4
+        temperature_slots = self.mqtt.battery_count if self.mqtt.topology else 4
+        for i in range(1, temperature_slots + 1):
             self._dbusservice.add_path(f"/System/Temperature{i}", None, writeable=True)
             self._dbusservice.add_path(f"/System/Temperature{i}Name", f"BMS {i}", writeable=True)
         self._dbusservice.add_path("/System/MOSTemperature", None, writeable=True)
+        if self.mqtt.topology:
+            self._dbusservice.add_path("/Info/TopologyId", self.mqtt.topology.id)
+            self._dbusservice.add_path("/Info/TelemetrySchema", self.mqtt.topology.telemetry_schema)
+            for slot, member in enumerate(self.mqtt.topology.members, 1):
+                self._dbusservice.add_path(f"/Members/{slot}/BmsId", member.bms_id)
+                self._dbusservice.add_path(f"/Members/{slot}/CellCount", member.cells)
+                self._dbusservice.add_path(
+                    f"/Members/{slot}/CellOffset", self.mqtt.topology.cell_offsets[slot - 1]
+                )
 
         # Min/Max temperature with IDs
         self._dbusservice.add_path("/System/MinCellTemperature", None, writeable=True)
@@ -289,55 +363,70 @@ class DbusAggregateService:
         self._dbusservice.add_path("/History/ChargeCycles", None, writeable=True)
         self._dbusservice.add_path(PATH_TIME_TO_GO, None, writeable=True)
 
-        # Charge/discharge control (DVCC) - default values for 4S LiFePO4
-        # CVL = 3.65V × 4 cells × 4 batteries = 58.4V (series config)
-        # CCL/DCL = typical limits for 280Ah LiFePO4
+        # Never announce a controlling BMS (non-null CVL) before the first
+        # complete physical snapshot. No synthetic bootstrap permissions.
         self._dbusservice.add_path(
-            "/Info/MaxChargeCurrent",
-            100.0,
+            DBUS_MAX_CHARGE_CURRENT_PATH,
+            0.0,
             writeable=True,
             gettextcallback=_gettext_fmt("%.1fA"),
         )
         self._dbusservice.add_path(
-            "/Info/MaxDischargeCurrent",
-            120.0,
+            DBUS_MAX_DISCHARGE_CURRENT_PATH,
+            0.0,
             writeable=True,
             gettextcallback=_gettext_fmt("%.1fA"),
         )
         self._dbusservice.add_path(
             "/Info/MaxChargeVoltage",
-            58.4,
+            None,
             writeable=True,
             gettextcallback=_gettext_fmt("%.2fV"),
         )
         self._dbusservice.add_path(
             "/Info/MaxChargeCellVoltage",
-            3.65,
+            None,
             writeable=True,
-            gettextcallback=_gettext_fmt("%.3fV"),
+            gettextcallback=_gettext_fmt(CELL_VOLTAGE_FORMAT),
         )
 
         # IO
-        self._dbusservice.add_path("/Io/AllowToCharge", 1, writeable=True)
-        self._dbusservice.add_path("/Io/AllowToDischarge", 1, writeable=True)
-        self._dbusservice.add_path("/Io/AllowToBalance", 1, writeable=True)
+        self._dbusservice.add_path(DBUS_ALLOW_CHARGE_PATH, 0, writeable=True)
+        self._dbusservice.add_path(DBUS_ALLOW_DISCHARGE_PATH, 0, writeable=True)
+        self._dbusservice.add_path("/Io/AllowToBalance", 0, writeable=True)
 
         # Alarms
         setup_dbus_paths_alarms(self._dbusservice)
 
         # Reliability: stale data indicator (0=fresh, 1=stale)
         self._dbusservice.add_path("/System/StaleData", 0, writeable=True)
+        self._dbusservice.add_path(DBUS_TELEMETRY_STATE_PATH, "INITIALIZING")
+        self._dbusservice.add_path(DBUS_TELEMETRY_SOURCE_PATH, self.mqtt.telemetry_source)
+        self._dbusservice.add_path(DBUS_TELEMETRY_PARTIAL_PATH, 0)
+        self._dbusservice.add_path(DBUS_MISSING_DATA_PATH, "")
+        self._dbusservice.add_path(DBUS_DATA_COMPLETE_PATH, 0)
+        self._dbusservice.add_path(DBUS_DATA_AGE_PATH, None)
+        self._dbusservice.add_path("/Info/DataTimeout", float(STALE_TIMEOUT))
+        self._dbusservice.add_path(DBUS_LAST_MEASUREMENT_PATH, None)
 
     def _set_communication_error(self, stale: bool) -> None:
         """Update /Alarms/CommunicationError and /System/StaleData from MQTT freshness."""
-        self._dbusservice["/Alarms/CommunicationError"] = 2 if stale else 0
+        alarm = 0
+        if stale:
+            alarm = 2 if self._has_ready_data else 1
+        self._dbusservice["/Alarms/CommunicationError"] = alarm
         self._dbusservice["/System/StaleData"] = 1 if stale else 0
         if stale != self._comm_alarm_active:
             self._comm_alarm_active = stale
             if stale:
-                logger.error(
-                    "ALARM: BMS telemetry is missing, offline or older than %ss", STALE_TIMEOUT
-                )
+                if self._has_ready_data:
+                    logger.error(
+                        "ALARM: BMS telemetry is missing, offline or older than %ss", STALE_TIMEOUT
+                    )
+                else:
+                    logger.info(
+                        "Waiting for first complete live BMS snapshot; discharge remains blocked"
+                    )
             else:
                 logger.info("All configured BMS telemetry is fresh, CommunicationError cleared")
 
@@ -361,13 +450,26 @@ class DbusAggregateService:
         """Fail closed until the entire configured series chain is fresh."""
         self._dbusservice["/Connected"] = 0
         self._set_communication_error(True)
-        self._dbusservice[ALARM_PATH_INTERNAL_FAILURE] = 2
+        self._dbusservice[ALARM_PATH_INTERNAL_FAILURE] = 2 if self._has_ready_data else 0
+        self._dbusservice[DBUS_TELEMETRY_STATE_PATH] = (
+            "STALE" if self._has_ready_data else "INITIALIZING"
+        )
+        self._dbusservice[DBUS_TELEMETRY_SOURCE_PATH] = self.mqtt.telemetry_source
+        self._dbusservice[DBUS_TELEMETRY_PARTIAL_PATH] = int(self.mqtt.telemetry_partial)
+        self._dbusservice[DBUS_MISSING_DATA_PATH] = (
+            data["missing_data"] if data else self.mqtt.missing_data_reason()
+        )
+        self._dbusservice[DBUS_DATA_COMPLETE_PATH] = 0
+        self._dbusservice[DBUS_DATA_AGE_PATH] = None
+        self._dbusservice[DBUS_LAST_MEASUREMENT_PATH] = None
+        if self._has_ready_data:
+            self._previous_limits = (0.0, 0.0)
         self._update_module_status(data)
         for path in (
-            "/Io/AllowToCharge",
-            "/Io/AllowToDischarge",
-            "/Info/MaxChargeCurrent",
-            "/Info/MaxDischargeCurrent",
+            DBUS_ALLOW_CHARGE_PATH,
+            DBUS_ALLOW_DISCHARGE_PATH,
+            DBUS_MAX_CHARGE_CURRENT_PATH,
+            DBUS_MAX_DISCHARGE_CURRENT_PATH,
         ):
             self._dbusservice[path] = 0
         for path in (
@@ -376,19 +478,46 @@ class DbusAggregateService:
             PATH_DC_POWER,
             "/Dc/0/Temperature",
             "/Soc",
-            "/Capacity",
+            DBUS_CAPACITY_PATH,
             PATH_TIME_TO_GO,
+            DBUS_MIN_CELL_VOLTAGE_PATH,
+            DBUS_MAX_CELL_VOLTAGE_PATH,
+            DBUS_VOLTAGE_SUM_PATH,
+            DBUS_VOLTAGE_DIFF_PATH,
         ):
             self._dbusservice[path] = None
+        for index in range(self.mqtt.total_cells):
+            self._dbusservice[f"/Cell/{index}/Voltage"] = None
+            self._dbusservice[f"/Voltages/Cell{index + 1}"] = None
 
     def update(self):
-        """Update D-Bus values from MQTT data"""
-        data = self.mqtt.get_aggregate_data()
+        """Publish one consistent measurement/permission change notification."""
+        publisher = self._dbusservice
+        with publisher as transaction:
+            self._dbusservice = transaction
+            try:
+                self._publish_snapshot(self.mqtt.get_aggregate_data())
+            except Exception:
+                # Even a failed calculation must not leave prior permissions
+                # paired with partially updated measurements.
+                self._set_unavailable(None)
+                raise
+            finally:
+                self._dbusservice = publisher
+
+    def _publish_snapshot(self, data: dict[str, Any] | None) -> None:
         if not data or not data["data_complete"]:
             self._set_unavailable(data)
             return
 
+        self._has_ready_data = True
         self._dbusservice["/Connected"] = 1
+        self._dbusservice[DBUS_TELEMETRY_SOURCE_PATH] = data["telemetry_source"]
+        self._dbusservice[DBUS_TELEMETRY_PARTIAL_PATH] = int(data["telemetry_partial"])
+        self._dbusservice[DBUS_MISSING_DATA_PATH] = data["missing_data"]
+        self._dbusservice[DBUS_DATA_COMPLETE_PATH] = 1
+        self._dbusservice[DBUS_DATA_AGE_PATH] = max(0.0, monotonic() - data["oldest_sample_time"])
+        self._dbusservice[DBUS_LAST_MEASUREMENT_PATH] = data["oldest_sample_time"]
 
         self._set_communication_error(False)
 
@@ -400,14 +529,16 @@ class DbusAggregateService:
 
         # State of charge
         self._dbusservice["/Soc"] = round(data["soc"], 1)
-        self._dbusservice["/Capacity"] = round(data["capacity"], 1)
+        self._dbusservice[DBUS_CAPACITY_PATH] = (
+            round(data["capacity"], 1) if data["capacity"] is not None else None
+        )
         if data.get("capacity_full") and data["capacity_full"] > 0:
             self._dbusservice["/InstalledCapacity"] = round(data["capacity_full"], 0)
 
         self._update_time_to_go(data)
 
         # Cell voltages with IDs
-        self._dbusservice["/System/NrOfCellsPerBattery"] = self.mqtt.cells_per_bms
+        self._dbusservice["/System/NrOfCellsPerBattery"] = self.mqtt.uniform_cells_per_bms
         self._update_cell_voltages(data)
 
         # Per-battery temperatures plus min/max with IDs
@@ -420,8 +551,8 @@ class DbusAggregateService:
         self._dbusservice["/History/ChargeCycles"] = data["cycles"]
 
         # Charge/discharge control
-        self._dbusservice["/Io/AllowToCharge"] = 1 if data["allow_charge"] else 0
-        self._dbusservice["/Io/AllowToDischarge"] = 1 if data["allow_discharge"] else 0
+        self._dbusservice[DBUS_ALLOW_CHARGE_PATH] = 1 if data["allow_charge"] else 0
+        self._dbusservice[DBUS_ALLOW_DISCHARGE_PATH] = 1 if data["allow_discharge"] else 0
 
         # Update alarms based on data
         self._update_alarms(data)
@@ -429,15 +560,49 @@ class DbusAggregateService:
         # DVCC: Dynamic Voltage and Current Control
         # Calculate and publish CCL/DCL/CVL for Victron to use
         self._update_dvcc(data)
+        self._apply_partial_frame_limits(data)
+
+    def _apply_partial_frame_limits(self, data: dict[str, Any]) -> None:
+        """Publish limits and state without relaxing a partial frame's protection."""
+        # A partial round can tighten limits from newly observed protections,
+        # but cannot lift a previously published block or reduced current limit.
+        limit_paths = (DBUS_MAX_CHARGE_CURRENT_PATH, DBUS_MAX_DISCHARGE_CURRENT_PATH)
+        if data["telemetry_partial"] and self._previous_limits is not None:
+            for path, previous in zip(limit_paths, self._previous_limits):
+                self._dbusservice[path] = min(self._dbusservice[path], previous)
+        self._previous_limits = tuple(self._dbusservice[path] for path in limit_paths)
+        if self._control_profile is None or data["telemetry_partial"]:
+            # Keep the legacy partial-frame hold and published-limit feedback.
+            self.dvcc.last_ccl, self.dvcc.last_dcl = self._previous_limits
+        # Complete explicit frames keep the controller's unrounded state so
+        # recovery increments smaller than 0.1 A accumulate over several polls.
+        for path, limit in zip(
+            (DBUS_ALLOW_CHARGE_PATH, DBUS_ALLOW_DISCHARGE_PATH), self._previous_limits
+        ):
+            if limit == 0:
+                self._dbusservice[path] = 0
+        if (
+            self._dbusservice[DBUS_MAX_CHARGE_CURRENT_PATH] == 0
+            or self._dbusservice[DBUS_MAX_DISCHARGE_CURRENT_PATH] == 0
+        ):
+            telemetry_state = "PROTECTION"
+        elif data["telemetry_partial"]:
+            telemetry_state = "DEGRADED"
+        else:
+            telemetry_state = "READY"
+        self._dbusservice[DBUS_TELEMETRY_STATE_PATH] = telemetry_state
 
     def _update_time_to_go(self, data: dict[str, Any]) -> None:
         """Compute and publish estimated time-to-go (in seconds)."""
         current = data["current"]
         capacity = data["capacity"]
         capacity_full = data.get("capacity_full", 0)
+        if capacity is None:
+            self._dbusservice[PATH_TIME_TO_GO] = None
+            return
 
         # Sanity check: capacity_full should be reasonable (< 10x remaining capacity)
-        if capacity_full > capacity * 10 or capacity_full < capacity:
+        if not self.mqtt.topology and (capacity_full > capacity * 10 or capacity_full < capacity):
             capacity_full = capacity * 100 / max(10, data["soc"])
 
         if current < -0.5 and capacity > 0:
@@ -457,18 +622,20 @@ class DbusAggregateService:
     def _update_cell_voltages(self, data: dict[str, Any]) -> None:
         """Publish min/max cell info and per-cell voltages for GUI v2."""
         if data["min_cell"] is not None:
-            self._dbusservice["/System/MinCellVoltage"] = round(data["min_cell"], 3)
+            self._dbusservice[DBUS_MIN_CELL_VOLTAGE_PATH] = round(data["min_cell"], 3)
             self._dbusservice["/System/MinVoltageCellId"] = data.get("min_cell_id", 1)
         if data["max_cell"] is not None:
-            self._dbusservice["/System/MaxCellVoltage"] = round(data["max_cell"], 3)
+            self._dbusservice[DBUS_MAX_CELL_VOLTAGE_PATH] = round(data["max_cell"], 3)
             self._dbusservice["/System/MaxVoltageCellId"] = data.get("max_cell_id", 1)
         if data["min_cell"] and data["max_cell"]:
-            self._dbusservice["/Voltages/Sum"] = round(data["voltage"], 2)
-            self._dbusservice["/Voltages/Diff"] = round(data["max_cell"] - data["min_cell"], 3)
+            self._dbusservice[DBUS_VOLTAGE_SUM_PATH] = round(data["voltage"], 2)
+            self._dbusservice[DBUS_VOLTAGE_DIFF_PATH] = round(
+                data["max_cell"] - data["min_cell"], 3
+            )
 
         # Update individual cell voltages for GUI v2
         all_cells = data.get("all_cells", [])
-        total_cells = self.mqtt.battery_count * self.mqtt.cells_per_bms
+        total_cells = self.mqtt.total_cells
 
         # Update /System/NrOfCells
         self._dbusservice["/System/NrOfCells"] = total_cells
@@ -504,14 +671,19 @@ class DbusAggregateService:
         # Temperature with IDs
         if data.get("min_temp") is not None:
             self._dbusservice["/System/MinCellTemperature"] = round(data["min_temp"], 1)
-            self._dbusservice["/System/MinTemperatureCellId"] = data.get("min_temp_id", 1)
+            # None when temps_per_bms is undersized (IDs withheld); never invent an ID.
+            self._dbusservice["/System/MinTemperatureCellId"] = data.get("min_temp_id")
         if data.get("max_temp") is not None:
             self._dbusservice["/System/MaxCellTemperature"] = round(data["max_temp"], 1)
-            self._dbusservice["/System/MaxTemperatureCellId"] = data.get("max_temp_id", 1)
+            self._dbusservice["/System/MaxTemperatureCellId"] = data.get("max_temp_id")
 
     def _update_soc_alarm(self, data: dict[str, Any]):
-        """Publish every sample; log transitions and a two-minute reminder."""
-        soc = data.get("soc", 100)
+        """Publish every sample; log transitions and a two-minute reminder.
+
+        The displayed /Soc is a high percentile, but a low member must still
+        raise the alarm because it limits the usable series string.
+        """
+        soc = data.get("soc_min", data.get("soc", 100))
         if soc <= self.config.battery.alarm_low_soc_critical:
             severity = 2
         elif soc <= self.config.battery.alarm_low_soc:
@@ -577,7 +749,12 @@ class DbusAggregateService:
         if min_cell is None or max_cell is None:
             return
         diff = max_cell - min_cell
-        if diff >= self.config.battery.alarm_cell_imbalance * 2:
+        critical = (
+            self._control_profile.imbalance_critical
+            if self._control_profile
+            else self.config.battery.alarm_cell_imbalance * 2
+        )
+        if diff >= critical:
             self._dbusservice[ALARM_PATH_CELL_IMBALANCE] = 2
             logger.warning("ALARM: High Cell Imbalance (%.3fV)", diff)
         elif diff >= self.config.battery.alarm_cell_imbalance:
@@ -638,6 +815,33 @@ class DbusAggregateService:
             return
 
         cell_count = data.get("cell_count", 16)
+        if self.mqtt.topology:
+            profile = self.mqtt.topology.protection_profile
+            if profile is None:
+                raise ValueError("managed topology requires an explicit protection profile")
+            self._apply_profile_voltage_alarms(voltage, cell_count, profile)
+            return
+        self._apply_legacy_voltage_alarms(voltage, cell_count)
+
+    def _apply_profile_voltage_alarms(
+        self, voltage: float, cell_count: int, profile: DvccProfile
+    ) -> None:
+        """Apply the commissioned protection thresholds to both voltage alarms."""
+        if voltage <= cell_count * profile.discharge_cell_cutoff:
+            self._dbusservice[ALARM_PATH_LOW_VOLTAGE] = 2
+        elif voltage <= cell_count * profile.discharge_cell_start_limit:
+            self._dbusservice[ALARM_PATH_LOW_VOLTAGE] = 1
+        else:
+            self._dbusservice[ALARM_PATH_LOW_VOLTAGE] = 0
+        if voltage >= cell_count * profile.cell_cutoff:
+            self._dbusservice[ALARM_PATH_HIGH_VOLTAGE] = 2
+        elif voltage >= cell_count * profile.cell_near_full:
+            self._dbusservice[ALARM_PATH_HIGH_VOLTAGE] = 1
+        else:
+            self._dbusservice[ALARM_PATH_HIGH_VOLTAGE] = 0
+
+    def _apply_legacy_voltage_alarms(self, voltage: float, cell_count: int) -> None:
+        """Apply LiFePO4 heuristic thresholds when no profile is configured."""
         expected_nominal = cell_count * 3.2  # LiFePO4 nominal
         expected_min = cell_count * 2.8
         expected_max = cell_count * 3.65
@@ -683,8 +887,9 @@ class DbusAggregateService:
         Victron MPPT/Inverter will respect these limits when DVCC is enabled
         in the GX device settings.
         """
-        # Calculate DVCC parameters
-        dvcc = self.dvcc.calculate(data)
+        # Calculate DVCC parameters. The SOC taper deliberately keeps using the
+        # weakest member even though /Soc displays the high percentile.
+        dvcc = self.dvcc.calculate({**data, "soc": data.get("soc_min", data.get("soc"))})
 
         ccl = dvcc["ccl"]
         dcl = dvcc["dcl"]
@@ -697,8 +902,8 @@ class DbusAggregateService:
         cell_delta = dvcc.get("cell_delta")
 
         # Update D-Bus values for Victron DVCC
-        self._dbusservice["/Info/MaxChargeCurrent"] = ccl
-        self._dbusservice["/Info/MaxDischargeCurrent"] = dcl
+        self._dbusservice[DBUS_MAX_CHARGE_CURRENT_PATH] = ccl
+        self._dbusservice[DBUS_MAX_DISCHARGE_CURRENT_PATH] = dcl
         self._dbusservice["/Info/MaxChargeVoltage"] = cvl
 
         # Update max cell voltage for reference
@@ -708,10 +913,15 @@ class DbusAggregateService:
         # Log DVCC status periodically or on significant changes
         now = time()
         should_log = False
-        is_limiting = ccl < DVCC_MAX_CHARGE_CURRENT * 0.9
+        maximum = (
+            self._control_profile.max_charge_current
+            if self._control_profile
+            else DVCC_MAX_CHARGE_CURRENT
+        )
+        is_limiting = ccl < maximum * 0.9
 
         # Log when heavily limited; otherwise periodic (interval, or 4x interval when not limiting)
-        if ccl < DVCC_MAX_CHARGE_CURRENT * 0.5:
+        if ccl < maximum * 0.5:
             should_log = True
         else:
             log_interval = self.dvcc_log_interval if is_limiting else self.dvcc_log_interval * 4
@@ -730,7 +940,12 @@ class DbusAggregateService:
             )
 
         # If CCL is critically low, log warning with cell info
-        if ccl <= DVCC_MIN_CHARGE_CURRENT and ccl_reason not in (
+        minimum = (
+            self._control_profile.min_charge_current
+            if self._control_profile
+            else DVCC_MIN_CHARGE_CURRENT
+        )
+        if ccl <= minimum and ccl_reason not in (
             "normal",
             "soc_ok",
             "temp_ok",
@@ -762,7 +977,12 @@ class DbusAggregateService:
             else ""
         )
 
-        if ccl < DVCC_MAX_CHARGE_CURRENT * 0.5:
+        maximum = (
+            self._control_profile.max_charge_current
+            if self._control_profile
+            else DVCC_MAX_CHARGE_CURRENT
+        )
+        if ccl < maximum * 0.5:
             logger.info(
                 "DVCC limiting current to %.1fA because of %s%s",
                 ccl,
@@ -790,6 +1010,13 @@ class DbusAggregateService:
 def main():
     """Main entry point for MQTT battery D-Bus service."""
     config, _args = load_config()
+    if _args.validate_topology:
+        from dataclasses import asdict
+
+        print(json.dumps(asdict(config.topology), indent=2, allow_nan=False))
+        return
+    if config.topology and config.topology.output == "offline" and not _args.observe_seconds:
+        raise SystemExit("offline topology requires --observe-seconds; no D-Bus service registered")
 
     logger.info("=== dbus-mqtt-battery v%s ===", VERSION)
     logger.info("MQTT Broker: %s:%s", config.mqtt.broker, config.mqtt.port)
@@ -802,13 +1029,14 @@ def main():
     logger.info("D-Bus service: com.victronenergy.battery.%s", config.dbus.service_suffix)
 
     # Setup D-Bus main loop
-    mainloop = setup_main_loop()
+    mainloop = setup_main_loop() if not _args.observe_seconds else None
 
     # Variables for cleanup
     mqtt_client = None
 
     # Register signal handlers
-    register_signal_handlers(mainloop)
+    if mainloop is not None:
+        register_signal_handlers(mainloop)
 
     # Create MQTT client
     mqtt_client = MqttBatteryClient(
@@ -819,10 +1047,25 @@ def main():
         config.battery.capacity,
         config.battery.bms_first,
         config.battery.cells_per_bms,
+        config.battery.temps_per_bms,
+        config.mqtt.telemetry_mode,
+        local_only=config.mqtt.local_only,
+        topology=config.topology,
     )
     if not mqtt_client.connect():
         logger.warning("Failed to connect to MQTT broker")
         sys.exit(1)
+    if _args.observe_seconds:
+        from dbus_mqtt_battery.observe import observe
+
+        try:
+            report = observe(mqtt_client, _args.observe_seconds)
+            print(json.dumps(report, indent=2, allow_nan=False))
+        finally:
+            mqtt_client.disconnect()
+        if not report["complete_samples"]:
+            raise SystemExit(2)
+        return
 
     # Wait for initial data
     logger.info("Waiting for MQTT data...")
