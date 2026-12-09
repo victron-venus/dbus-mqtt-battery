@@ -2,10 +2,6 @@ name: CI
 
 on:
   workflow_call:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -13,9 +9,12 @@ permissions:
 jobs:
   ci:
     name: CI
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@892eb9f882d8a67b2df1c9b63567f0d4845fcf20
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@815827a27674ca813f66757fbdba2ac60e729e26 # main
     with:
-      python-version: '3.11'
+      use-uv-lock: true
+      dependency-extras: "dev,test"
+      build-dependency-group: build
+      python-version: '3.12.13'
       # Coverage gate disabled — package has no coverage instrumentation; add
       # --cov=dbus_mqtt_battery to the pytest args once coverage is added.
       coverage-threshold: 0

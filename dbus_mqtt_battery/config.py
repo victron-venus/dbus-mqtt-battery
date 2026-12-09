@@ -15,6 +15,8 @@ Example config file:
     count = 4
     capacity = 280
     cells_per_bms = 4
+    temps_per_bms = 2
+    ; Must be >= densest per-BMS temperature sensor index (never shrink at runtime).
     bms_first = 1
 
     [dbus]
@@ -27,12 +29,17 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import ipaddress
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .topology import ChainTopology
 
 # Version
-VERSION = "2.7.6"
+VERSION = "2.8.2"
 
 # Default values
 DEFAULT_MQTT_BROKER = "localhost"
@@ -40,6 +47,7 @@ DEFAULT_MQTT_PORT = 1883
 DEFAULT_BATTERY_COUNT = 4
 DEFAULT_INSTALLED_CAPACITY = 280.0
 DEFAULT_CELLS_PER_BMS = 4
+DEFAULT_TEMPS_PER_BMS = 2
 DEFAULT_BMS_FIRST = 1
 DEFAULT_DEVICE_INSTANCE = 512
 DEFAULT_SERVICE_SUFFIX = "mqtt_chain"
@@ -86,6 +94,21 @@ class MqttConfig:
     broker: str = DEFAULT_MQTT_BROKER
     port: int = DEFAULT_MQTT_PORT
     topic_prefix: str = DEFAULT_TOPIC_PREFIX
+    telemetry_mode: str = "atomic"
+    local_only: bool = False
+
+
+def local_broker_address(broker: str) -> str:
+    """Pin a local-only connection to a numeric loopback address without DNS."""
+    if broker.lower() == "localhost":
+        return "127.0.0.1"
+    try:
+        address = ipaddress.ip_address(broker)
+    except ValueError as exc:
+        raise ValueError("local_only requires localhost or a numeric loopback address") from exc
+    if not address.is_loopback:
+        raise ValueError("local_only requires localhost or a numeric loopback address")
+    return str(address)
 
 
 @dataclass
@@ -95,6 +118,7 @@ class BatteryConfig:
     count: int = DEFAULT_BATTERY_COUNT
     capacity: float = DEFAULT_INSTALLED_CAPACITY
     cells_per_bms: int = DEFAULT_CELLS_PER_BMS
+    temps_per_bms: int = DEFAULT_TEMPS_PER_BMS
     bms_first: int = DEFAULT_BMS_FIRST
     alarm_low_soc: int = DEFAULT_ALARM_LOW_SOC
     alarm_low_soc_critical: int = DEFAULT_ALARM_LOW_SOC_CRITICAL
@@ -103,10 +127,10 @@ class BatteryConfig:
     alarm_high_cell_voltage: float = DEFAULT_ALARM_HIGH_CELL_VOLTAGE
     alarm_high_cell_critical: float = DEFAULT_ALARM_HIGH_CELL_CRITICAL
     alarm_cell_imbalance: float = DEFAULT_ALARM_CELL_IMBALANCE
-    alarm_high_temp: int = DEFAULT_ALARM_HIGH_TEMP
-    alarm_high_temp_critical: int = DEFAULT_ALARM_HIGH_TEMP_CRITICAL
-    alarm_low_temp: int = DEFAULT_ALARM_LOW_TEMP
-    alarm_low_temp_critical: int = DEFAULT_ALARM_LOW_TEMP_CRITICAL
+    alarm_high_temp: float = DEFAULT_ALARM_HIGH_TEMP
+    alarm_high_temp_critical: float = DEFAULT_ALARM_HIGH_TEMP_CRITICAL
+    alarm_low_temp: float = DEFAULT_ALARM_LOW_TEMP
+    alarm_low_temp_critical: float = DEFAULT_ALARM_LOW_TEMP_CRITICAL
 
 
 @dataclass
@@ -125,6 +149,16 @@ class Config:
     mqtt: MqttConfig = field(default_factory=MqttConfig)
     battery: BatteryConfig = field(default_factory=BatteryConfig)
     dbus: DbusConfig = field(default_factory=DbusConfig)
+    topology: ChainTopology | None = None
+
+    def validate(self) -> None:
+        """Raise ValueError for configuration that cannot export safe temperature IDs."""
+        if self.mqtt.local_only:
+            local_broker_address(self.mqtt.broker)
+        if self.battery.temps_per_bms < 1:
+            raise ValueError("temps_per_bms must be >= 1")
+        if self.mqtt.telemetry_mode not in ("atomic", "legacy"):
+            raise ValueError("telemetry_mode must be atomic or legacy")
 
     @classmethod
     def from_file(cls, path: str | Path) -> Config:
@@ -137,15 +171,20 @@ class Config:
         dbus = DbusConfig()
 
         if "mqtt" in config:
+            mqtt.local_only = config.getboolean("mqtt", "local_only", fallback=mqtt.local_only)
             mqtt.broker = config.get("mqtt", "broker", fallback=mqtt.broker)
             mqtt.port = config.getint("mqtt", "port", fallback=mqtt.port)
             mqtt.topic_prefix = config.get("mqtt", "topic_prefix", fallback=mqtt.topic_prefix)
+            mqtt.telemetry_mode = config.get("mqtt", "telemetry_mode", fallback=mqtt.telemetry_mode)
 
         if "battery" in config:
             battery.count = config.getint("battery", "count", fallback=battery.count)
             battery.capacity = config.getfloat("battery", "capacity", fallback=battery.capacity)
             battery.cells_per_bms = config.getint(
                 "battery", "cells_per_bms", fallback=battery.cells_per_bms
+            )
+            battery.temps_per_bms = config.getint(
+                "battery", "temps_per_bms", fallback=battery.temps_per_bms
             )
             battery.bms_first = config.getint("battery", "bms_first", fallback=battery.bms_first)
             battery.alarm_low_soc = config.getint(
@@ -211,6 +250,17 @@ def create_argument_parser() -> argparse.ArgumentParser:
         type=str,
         help="Path to config file (INI format). CLI args override file values.",
     )
+    parser.add_argument("--topology", help="Explicit versioned topology manifest")
+    parser.add_argument("--chain", help="Chain ID selected from the topology manifest")
+    parser.add_argument(
+        "--validate-topology", action="store_true", help="Validate and exit without connecting"
+    )
+    parser.add_argument(
+        "--observe-seconds",
+        type=int,
+        default=0,
+        help="Read MQTT and print diagnostics without registering a D-Bus service",
+    )
 
     # MQTT settings
     mqtt_group = parser.add_argument_group("MQTT settings")
@@ -222,6 +272,19 @@ def create_argument_parser() -> argparse.ArgumentParser:
     )
     mqtt_group.add_argument(
         "--topic-prefix", default=argparse.SUPPRESS, help="MQTT topic prefix (default: battery)"
+    )
+    mqtt_group.add_argument(
+        "--telemetry-mode",
+        choices=("atomic", "legacy"),
+        default=argparse.SUPPRESS,
+        help="Require coherent producer telemetry (default: atomic); legacy opts into weaker freshness",
+    )
+
+    mqtt_group.add_argument(
+        "--local-only",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Allow only a numeric loopback broker; localhost is pinned to IPv4 loopback",
     )
 
     # Battery settings
@@ -245,6 +308,12 @@ def create_argument_parser() -> argparse.ArgumentParser:
         type=int,
         default=argparse.SUPPRESS,
         help="Number of cells per BMS module (default: 4)",
+    )
+    battery_group.add_argument(
+        "--temps-per-bms",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="Configured temperature-ID stride per BMS (default: 2). Must be >= densest per-BMS sensor index; undersized configs withhold IDs instead of renumbering or emitting collisions.",
     )
     battery_group.add_argument(
         "--bms-first",
@@ -341,25 +410,36 @@ def create_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def merge_config_and_args(config: Config, args: argparse.Namespace) -> Config:
-    """Merge config file values with CLI arguments (CLI wins)."""
-    # MQTT overrides
+def _merge_mqtt_args(config: Config, args: argparse.Namespace) -> None:
+    """Apply explicitly supplied mqtt overrides in command-line order."""
+    if hasattr(args, "local_only"):
+        config.mqtt.local_only = args.local_only
     if hasattr(args, "broker"):
         config.mqtt.broker = args.broker
     if hasattr(args, "port"):
         config.mqtt.port = args.port
     if hasattr(args, "topic_prefix"):
         config.mqtt.topic_prefix = args.topic_prefix
+    if hasattr(args, "telemetry_mode"):
+        config.mqtt.telemetry_mode = args.telemetry_mode
 
-    # Battery overrides
+
+def _merge_battery_args(config: Config, args: argparse.Namespace) -> None:
+    """Apply explicitly supplied battery overrides in command-line order."""
     if hasattr(args, "battery_count"):
         config.battery.count = args.battery_count
     if hasattr(args, "capacity"):
         config.battery.capacity = args.capacity
     if hasattr(args, "cells_per_bms"):
         config.battery.cells_per_bms = args.cells_per_bms
+    if hasattr(args, "temps_per_bms"):
+        config.battery.temps_per_bms = args.temps_per_bms
     if hasattr(args, "bms_first"):
         config.battery.bms_first = args.bms_first
+
+
+def _merge_alarms_args(config: Config, args: argparse.Namespace) -> None:
+    """Apply explicitly supplied alarms overrides in command-line order."""
     if hasattr(args, "alarm_low_soc"):
         config.battery.alarm_low_soc = args.alarm_low_soc
     if hasattr(args, "alarm_low_soc_critical"):
@@ -383,7 +463,9 @@ def merge_config_and_args(config: Config, args: argparse.Namespace) -> Config:
     if hasattr(args, "alarm_low_temp_critical"):
         config.battery.alarm_low_temp_critical = args.alarm_low_temp_critical
 
-    # D-Bus overrides
+
+def _merge_dbus_args(config: Config, args: argparse.Namespace) -> None:
+    """Apply explicitly supplied dbus overrides in command-line order."""
     if hasattr(args, "instance"):
         config.dbus.instance = args.instance
     if hasattr(args, "service_suffix"):
@@ -391,6 +473,14 @@ def merge_config_and_args(config: Config, args: argparse.Namespace) -> Config:
     if hasattr(args, "product_name"):
         config.dbus.product_name = args.product_name
 
+
+def merge_config_and_args(config: Config, args: argparse.Namespace) -> Config:
+    """Merge config file values with CLI arguments (CLI wins)."""
+    _merge_mqtt_args(config, args)
+    _merge_battery_args(config, args)
+    _merge_alarms_args(config, args)
+    _merge_dbus_args(config, args)
+    config.validate()
     return config
 
 
@@ -404,6 +494,14 @@ def load_config() -> tuple[Config, argparse.Namespace]:
     parser = create_argument_parser()
     args = parser.parse_args()
 
+    if args.observe_seconds < 0 or args.observe_seconds > 3600:
+        parser.error("--observe-seconds must be between 0 and 3600")
+    if (args.chain or args.validate_topology) and not args.topology:
+        parser.error("--chain and --validate-topology require --topology")
+    if args.topology:
+        config = _build_topology_config(parser, args)
+        return config, args
+
     # Load from config file if specified
     if hasattr(args, "config") and args.config:
         config = Config.from_file(args.config)
@@ -414,3 +512,48 @@ def load_config() -> tuple[Config, argparse.Namespace]:
     config = merge_config_and_args(config, args)
 
     return config, args
+
+
+def _build_topology_config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Config:
+    """Build the self-contained configuration for one explicitly chosen chain."""
+    from .topology import load_topology  # optional capability; old path is unchanged
+
+    conflicts = {
+        "battery_count",
+        "capacity",
+        "cells_per_bms",
+        "temps_per_bms",
+        "bms_first",
+        "topic_prefix",
+        "telemetry_mode",
+        "instance",
+        "service_suffix",
+        "product_name",
+    }
+    conflicts.update(name for name in vars(args) if name.startswith("alarm_"))
+    if conflicts.intersection(vars(args)):
+        parser.error(
+            "topology cannot be combined with legacy inventory, identity or alarm overrides"
+        )
+    # A new manifest is self-contained. Only an explicitly chosen transport
+    # INI is read; ambient legacy battery settings cannot leak into it.
+    config = Config.from_file(args.config) if args.config else Config()
+    config.battery, config.dbus = BatteryConfig(), DbusConfig()
+    try:
+        chain = load_topology(args.topology, args.chain)
+    except (OSError, ValueError, TypeError) as error:
+        parser.error(str(error))
+    config.topology = chain
+    config.mqtt.topic_prefix = chain.topic_prefix
+    config.mqtt.telemetry_mode = "atomic"
+    config.battery.count = chain.member_count
+    config.battery.cells_per_bms = chain.members[0].cells
+    config.battery.temps_per_bms = max(member.temperatures for member in chain.members)
+    config.battery.bms_first = chain.members[0].bms_id
+    config.battery.capacity = chain.installed_capacity or 0.0
+    config.dbus.instance = chain.device_instance
+    config.dbus.service_suffix = chain.service_suffix
+    config.dbus.product_name = chain.product_name
+    _merge_mqtt_args(config, args)
+    config.validate()
+    return config

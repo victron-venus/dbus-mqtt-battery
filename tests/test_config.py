@@ -5,6 +5,8 @@
 import os
 import tempfile
 
+import pytest
+
 from dbus_mqtt_battery.config import (
     CONFIG_FILE_LOCATIONS,
     DEFAULT_BATTERY_COUNT,
@@ -122,3 +124,69 @@ class TestAlarmDefaults:
         assert b.alarm_high_temp_critical == 55
         assert b.alarm_low_temp == 0
         assert b.alarm_low_temp_critical == -10
+
+
+def test_temperature_stride_file_and_cli_precedence(tmp_path):
+    config_path = tmp_path / "battery.ini"
+    config_path.write_text("[battery]\ntemps_per_bms = 4\n")
+    config = Config.from_file(config_path)
+    assert config.battery.temps_per_bms == 4
+    args = create_argument_parser().parse_args(["--temps-per-bms", "6"])
+    assert merge_config_and_args(config, args).battery.temps_per_bms == 6
+
+
+def test_temperature_stride_rejects_zero():
+    args = create_argument_parser().parse_args(["--temps-per-bms", "0"])
+    with pytest.raises(ValueError, match="temps_per_bms"):
+        merge_config_and_args(Config(), args)
+
+
+def test_atomic_mode_is_default_and_legacy_requires_explicit_configuration(tmp_path):
+    assert Config().mqtt.telemetry_mode == "atomic"
+    config_path = tmp_path / "battery.ini"
+    config_path.write_text("[mqtt]\ntelemetry_mode = legacy\n")
+    config = Config.from_file(config_path)
+    assert config.mqtt.telemetry_mode == "legacy"
+    args = create_argument_parser().parse_args(["--telemetry-mode", "atomic"])
+    assert merge_config_and_args(config, args).mqtt.telemetry_mode == "atomic"
+
+
+def test_invalid_telemetry_mode_is_rejected():
+    config = Config(mqtt=MqttConfig(telemetry_mode="fallback-silently"))
+    with pytest.raises(ValueError, match="telemetry_mode"):
+        config.validate()
+
+
+@pytest.mark.parametrize(
+    "broker",
+    [
+        "192.168.1.10",
+        "mqtt.example.test",
+        # Deliberately rejected wildcard fixture; no socket is opened.
+        "0.0.0.0",  # nosec B104
+        "::",
+        "127.0.0.1.evil.test",
+        "127.1",
+    ],
+)
+def test_local_only_rejects_non_numeric_or_remote_broker(broker):
+    config = Config(mqtt=MqttConfig(broker=broker, local_only=True))
+    with pytest.raises(ValueError, match="numeric loopback"):
+        config.validate()
+
+
+def test_local_only_file_and_cli(tmp_path):
+    path = tmp_path / "config.ini"
+    path.write_text("[mqtt]\nbroker = 127.0.0.2\nlocal_only = true\n")
+    config = Config.from_file(path)
+    config.validate()
+    assert config.mqtt.local_only is True
+    overridden = merge_config_and_args(
+        Config(), create_argument_parser().parse_args(["--local-only"])
+    )
+    assert overridden.mqtt.local_only is True
+
+
+@pytest.mark.parametrize("broker", ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "::1"])
+def test_local_only_accepts_loopback(broker):
+    Config(mqtt=MqttConfig(broker=broker, local_only=True)).validate()
