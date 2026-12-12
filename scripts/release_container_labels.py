@@ -4,11 +4,6 @@
 # mypy: ignore-errors
 # pylint: skip-file
 # fmt: off
-# Vendored release toolkit; change the toolkit source, then render again.
-# ruff: noqa
-# mypy: ignore-errors
-# pylint: skip-file
-# fmt: off
 """Derive OCI labels from the checked package inputs and exact source revision."""
 
 from __future__ import annotations

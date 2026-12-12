@@ -4,11 +4,6 @@
 # mypy: ignore-errors
 # pylint: skip-file
 # fmt: off
-# Vendored release toolkit; change the toolkit source, then render again.
-# ruff: noqa
-# mypy: ignore-errors
-# pylint: skip-file
-# fmt: off
 """Prepare exact versions before building and publish only matching build receipts."""
 
 from __future__ import annotations
