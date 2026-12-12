@@ -4,6 +4,11 @@
 # mypy: ignore-errors
 # pylint: skip-file
 # fmt: off
+# Vendored release toolkit; change the toolkit source, then render again.
+# ruff: noqa
+# mypy: ignore-errors
+# pylint: skip-file
+# fmt: off
 """Classify a complete automatic main push before proving prior publication.
 
 Only the explicitly reviewed test infrastructure below can avoid an automatic

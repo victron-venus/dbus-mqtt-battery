@@ -3,6 +3,11 @@
 # mypy: ignore-errors
 # pylint: skip-file
 # fmt: off
+# Vendored release toolkit; change the toolkit source, then render again.
+# ruff: noqa
+# mypy: ignore-errors
+# pylint: skip-file
+# fmt: off
 """Bounded shell-free POSIX process execution for release tooling."""
 
 from __future__ import annotations

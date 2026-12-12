@@ -4,6 +4,11 @@
 # mypy: ignore-errors
 # pylint: skip-file
 # fmt: off
+# Vendored release toolkit; change the toolkit source, then render again.
+# ruff: noqa
+# mypy: ignore-errors
+# pylint: skip-file
+# fmt: off
 """Install or verify the exact GitHub CLI qualified for release operations."""
 from __future__ import annotations
 
