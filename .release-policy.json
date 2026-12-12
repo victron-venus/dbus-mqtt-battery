@@ -68,16 +68,16 @@
         "ecosystem": "pep440"
       }
     ],
-    "toolkit_revision": "1a9432e2e88de1e5cc5a8a2a278f480f2737059a",
+    "toolkit_revision": "404d6d2dbf5976768f2d0442f2d8104110af0062",
     "required_build_receipts": [
       "release-inputs-package.json"
     ]
   },
   "single_entry_ci": true,
   "release_notes": "CHANGELOG.md",
-  "toolkit_revision": "1a9432e2e88de1e5cc5a8a2a278f480f2737059a",
+  "toolkit_revision": "404d6d2dbf5976768f2d0442f2d8104110af0062",
   "fuzzing": {
-    "toolkit_ref": "1a9432e2e88de1e5cc5a8a2a278f480f2737059a"
+    "toolkit_ref": "404d6d2dbf5976768f2d0442f2d8104110af0062"
   },
   "change_scope": {
     "documentation_paths": [
