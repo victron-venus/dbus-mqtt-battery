@@ -5,16 +5,20 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   ci:
     name: CI
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/python-ci.yml@aa4f5daee68fde20214dfbb14ffa0692575ac582 # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@a1cdada99d267dc71fb75e443fa80cc2eef7647d
     with:
-      use-uv-lock: true
-      dependency-extras: "dev,test"
-      build-dependency-group: build
+      gate-name: CI
       python-version: '3.12.13'
-      # Coverage gate disabled — package has no coverage instrumentation; add
-      # --cov=dbus_mqtt_battery to the pytest args once coverage is added.
-      coverage-threshold: 0
+      # Exactly what the replaced job installed before running the suite: uv, then
+      # the script's own prepared interpreter. It runs unchanged on whichever tier wins.
+      setup-command: |
+        curl -LsSf https://astral.sh/uv/0.13.4/install.sh | sh
+        export PATH="$HOME/.local/bin:$PATH"
+        bash scripts/ci.sh --install
+      suite-command: bash scripts/ci.sh
+      suite-timeout-minutes: 30
