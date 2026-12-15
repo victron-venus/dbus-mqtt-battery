@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 
 # Reviewed test harness: fixed commands and isolated fixture paths; no shell interpolation.
 import subprocess  # nosec B404
@@ -12,22 +13,38 @@ from pathlib import Path
 
 import pytest
 
+from scripts import version_plan
 from scripts.build_release import build_archive
 
 ROOT = Path(__file__).resolve().parents[1]
-TAG = (ROOT / "version").read_text().strip()
+TAG = "v" + (ROOT / "version").read_text().strip().removeprefix("v")
 
 
-def test_archive_contains_importable_runtime(tmp_path):
+@pytest.fixture()
+def staged(tmp_path):
+    """Return the tree the release workflow packages: the base stamped over placeholders."""
+    root = tmp_path / "tree"
+    shutil.copytree(
+        ROOT,
+        root,
+        ignore=shutil.ignore_patterns(".git", ".venv*", "__pycache__", "*.pyc", "release-dist"),
+    )
+    policy = json.loads((root / ".release-policy.json").read_text())
+    plan = version_plan.create_plan(TAG.removeprefix("v"), "stable", None, "0" * 40, policy)
+    version_plan.sync_versions(root, policy, plan)
+    return root
+
+
+def test_archive_contains_importable_runtime(staged, tmp_path):
     """Require reproducible, version-consistent files and a working extracted import."""
-    archive = build_archive(ROOT, TAG, tmp_path)
+    archive = build_archive(staged, TAG, tmp_path)
     checksum = archive.with_suffix(".gz.sha256").read_text().split()[0]
     assert hashlib.sha256(archive.read_bytes()).hexdigest() == checksum
-    assert tomllib.loads((ROOT / "pyproject.toml").read_text())["project"][
+    assert tomllib.loads((staged / "pyproject.toml").read_text())["project"][
         "version"
     ] == TAG.removeprefix("v")
     first_bytes = archive.read_bytes()
-    assert build_archive(ROOT, TAG, tmp_path).read_bytes() == first_bytes
+    assert build_archive(staged, TAG, tmp_path).read_bytes() == first_bytes
     with tarfile.open(archive) as package:
         assert package.getmember("dbus-mqtt-battery/setup").mode == 0o755
         package.extractall(tmp_path / "extracted", filter="data")
@@ -60,15 +77,15 @@ assert "dbus_shared" not in sys.modules
     )
 
 
-def test_release_tag_must_match_version(tmp_path):
+def test_release_tag_must_match_version(staged, tmp_path):
     """Reject accidental publication under a different version tag."""
     with pytest.raises(ValueError, match="committed version"):
-        build_archive(ROOT, "v0.0.0", tmp_path)
+        build_archive(staged, "v0.0.0", tmp_path)
 
 
-def test_archive_can_preflight_topology_without_device_libraries_or_checkout(tmp_path):
+def test_archive_can_preflight_topology_without_device_libraries_or_checkout(staged, tmp_path):
     """Ship the full opt-in runtime and run its standalone preflight in isolation."""
-    archive = build_archive(ROOT, TAG, tmp_path)
+    archive = build_archive(staged, TAG, tmp_path)
     with tarfile.open(archive) as package:
         names = set(package.getnames())
         required = {
