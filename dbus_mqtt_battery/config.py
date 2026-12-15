@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from .topology import ChainTopology
 
 # Version
-VERSION = "2.8.2"
+VERSION = "0.0.0+state"
 
 # Default values
 DEFAULT_MQTT_BROKER = "localhost"
