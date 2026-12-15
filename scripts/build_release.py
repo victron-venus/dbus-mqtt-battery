@@ -11,9 +11,14 @@ from pathlib import Path
 
 def build_archive(root: Path, tag: str, output: Path) -> Path:
     """Package explicit runtime inputs with reproducible metadata and a checksum."""
-    if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?|nightly", tag):
+    if not re.fullmatch(r"v?\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?|nightly", tag):
         raise ValueError("Expected a semantic version tag or nightly")
-    if tag != "nightly" and (root / "version").read_text().strip() != tag:
+    # The committed single-source file holds the bare base; a stamped build tree
+    # holds the tagged candidate. Both name the same release.
+    if tag != "nightly" and (root / "version").read_text().strip() not in {
+        tag,
+        tag.removeprefix("v"),
+    }:
         raise ValueError("Release tag must match the committed version file")
     paths = [
         root / name
